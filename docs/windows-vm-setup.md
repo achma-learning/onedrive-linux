@@ -42,7 +42,10 @@ onedrive-create-vm --edition win10-iot-ltsc --dry-run   # show the plan only
 What happens, in order:
 
 1. **ISO.** IoT editions are downloaded over HTTPS only (every redirect too)
-   into `~/.local/share/onedrive-linux/iso/`. **Integrity is mandatory:** the
+   into `~/.local/share/onedrive-linux/iso/`, from a **third-party mirror**
+   (`dl.bobpony.com`, URLs in `lib/editions.sh`): Microsoft only hands these
+   ISOs out through licensed channels. If you have the ISO from your
+   university or Microsoft, prefer `--iso PATH`. **Integrity is mandatory:** the
    SHA-256 is compared with the value in `lib/editions.sh` or `--iso-sha256`.
    A mismatch deletes the file and stops. Microsoft publishes **no** hash for
    these files, so the built-in values are empty: the command prints the
