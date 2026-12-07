@@ -15,22 +15,55 @@ jobs:
 
       - name: bash -n (syntax)
         run: |
-          for f in install.sh uninstall.sh lib/*.sh bin/*; do
+          for f in install.sh uninstall.sh lib/*.sh bin/* scripts/*.sh scripts/waydroid-helper; do
             echo "bash -n $f"; bash -n "$f"
           done
 
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -x install.sh uninstall.sh lib/*.sh bin/*
+          shellcheck -x install.sh uninstall.sh lib/*.sh bin/* scripts/*.sh scripts/waydroid-helper
 
       - name: help texts run
-        run: for f in bin/*; do "$f" --help >/dev/null; done
+        run: |
+          for f in bin/* scripts/*.sh; do echo "$f --help"; "$f" --help >/dev/null; done
+
+      - name: dry runs (host setup, Waydroid per distro, office apps)
+        env:
+          NO_COLOR: "1"
+        run: |
+          scripts/setup-host.sh --dry-run --yes --pm apt >/dev/null
+          scripts/setup-host.sh --dry-run --yes --pm dnf >/dev/null
+          t=$(mktemp -d)
+          printf 'ID=fedora\nVERSION_ID=43\n' >"$t/fedora"
+          printf 'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n' >"$t/deb13"
+          printf 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n' >"$t/deb12"
+          ODL_OS_RELEASE="$t/fedora" scripts/install-waydroid.sh --dry-run --pm dnf | grep -q 'dnf install -y waydroid'
+          ODL_OS_RELEASE="$t/deb13" scripts/install-waydroid.sh --dry-run --pm apt | grep -q -- '-t trixie-backports waydroid'
+          ODL_OS_RELEASE="$t/deb12" scripts/install-waydroid.sh --dry-run --pm apt | grep -q 'repo.waydro.id'
+          scripts/install-waydroid.sh --uninstall --dry-run --pm apt >/dev/null
+          HOME="$t/home" scripts/install-artcraft.sh --dry-run --yes --no-defaults >/dev/null
+          HOME="$t/home" ./install.sh --dry-run --yes --no-deps >/dev/null
+
+      - name: autounattend.xml is well-formed
+        run: |
+          sudo apt-get install -y --no-install-recommends libxml2-utils >/dev/null
+          xmllint --noout templates/autounattend.xml
+
+      - name: PSScriptAnalyzer (templates/*.ps1)
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          $r = Invoke-ScriptAnalyzer -Path templates -Recurse -Severity Error
+          $r | Format-Table -AutoSize
+          if ($r) { exit 1 }
 
       - name: no legacy 'odv' alias left
         # odv may only appear where it is cleaned up as a legacy name.
         run: |
           if grep -rnw -e odv . --exclude-dir=.git --exclude=CHANGELOG.md \
-               --exclude=install.sh --exclude=uninstall.sh --exclude=shellcheck.yml; then
+               --exclude=install.sh --exclude=uninstall.sh --exclude=shellcheck.yml \
+               --exclude=CONTEXT.md; then
             echo "found references to the old 'odv' alias"; exit 1
           fi
