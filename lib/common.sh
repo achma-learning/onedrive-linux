@@ -300,3 +300,74 @@ onedrive_path() {
   [[ -e $target ]] || die "not found: $target"
   printf '%s\n' "$target"
 }
+
+# --------------------------------------------------------------------------
+# QEMU guest agent (inside the Windows VM)
+# --------------------------------------------------------------------------
+ga_cmd() { vsh qemu-agent-command --domain "$VM" --timeout "${2:-15}" "$1" 2>/dev/null; }
+
+# ga_ping: true if the guest agent answers.
+ga_ping() { ga_cmd '{"execute":"guest-ping"}' 5 >/dev/null; }
+
+# ga_exec TIMEOUT PROGRAM [ARGS...]: run PROGRAM in the guest (as SYSTEM, the
+# agent's account) and wait for it. Sets GA_OUT / GA_ERR (decoded, CR stripped)
+# and returns the program's exit code, 124 on timeout, 125 if the agent failed.
+ga_exec() {
+  local timeout=$1 prog=$2 req st pid start=$SECONDS
+  shift 2
+  GA_OUT="" GA_ERR=""
+  # Arguments go through stdin, NUL-separated: jq would otherwise parse guest
+  # arguments such as "-NoProfile" as its own options.
+  local argv='[]'
+  if (($#)); then argv=$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000") | .[:-1]'); fi
+  req=$(jq -cn --arg p "$prog" --argjson a "$argv" \
+        '{execute: "guest-exec", arguments: {path: $p, arg: $a, "capture-output": true}}')
+  pid=$(ga_cmd "$req" 30 | jq -r '.return.pid // empty') || return 125
+  [[ $pid =~ ^[0-9]+$ ]] || return 125
+  while :; do
+    st=$(ga_cmd "{\"execute\":\"guest-exec-status\",\"arguments\":{\"pid\":$pid}}") || return 125
+    [[ $(jq -r '.return.exited' <<<"$st") == true ]] && break
+    ((SECONDS - start < timeout)) || return 124
+    sleep 1
+  done
+  GA_OUT=$(jq -r '.return["out-data"] // ""' <<<"$st" | base64 -d 2>/dev/null | tr -d '\r' || true)
+  GA_ERR=$(jq -r '.return["err-data"] // ""' <<<"$st" | base64 -d 2>/dev/null | tr -d '\r' || true)
+  return "$(jq -r '.return.exitcode // 1' <<<"$st")"
+}
+
+GUEST_DIR='C:\onedrive-linux'
+
+# ga_ps TIMEOUT SCRIPT.ps1 [ARGS...]: run one of our guest scripts.
+ga_ps() {
+  local timeout=$1 script=$2
+  shift 2
+  ga_exec "$timeout" powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+    -File "$GUEST_DIR\\$script" "$@"
+}
+
+# ga_file_exists 'C:\path': true if the file exists in the guest. The path must
+# not contain spaces (ours never do): cmd.exe /c quoting rules are fragile.
+ga_file_exists() { ga_exec 30 cmd.exe /c "if exist $1 (exit 0) else (exit 1)"; }
+
+# vm_edition: the edition recorded by onedrive-create-vm in the domain
+# description ("onedrive-linux edition=<id>"), empty if unknown.
+vm_edition() {
+  vsh desc --domain "$VM" 2>/dev/null | sed -n 's/.*onedrive-linux edition=\([a-z0-9-]*\).*/\1/p' | head -n1
+}
+
+# conf_set KEY VALUE: set KEY="VALUE" in the user config (create if needed).
+conf_set() {
+  local key=$1 val=$2 tmp
+  mkdir -p "$(dirname "$ODL_CONFIG")"
+  [[ -e $ODL_CONFIG ]] || install -m 0600 /dev/null "$ODL_CONFIG"
+  tmp=$(mktemp "$ODL_CONFIG.XXXXXX")
+  if grep -qE "^[[:space:]]*$key=" "$ODL_CONFIG"; then
+    awk -v k="$key" -v v="$val" 'BEGIN { re = "^[[:space:]]*" k "=" }
+      $0 ~ re { print k "=\"" v "\""; next } { print }' "$ODL_CONFIG" >"$tmp"
+  else
+    cat "$ODL_CONFIG" >"$tmp"
+    printf '%s="%s"\n' "$key" "$val" >>"$tmp"
+  fi
+  chmod 0600 "$tmp"
+  mv "$tmp" "$ODL_CONFIG"
+}
