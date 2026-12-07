@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# onedrive-stop (alias: odx): shut the VM down cleanly.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [--force] [--timeout SECS]
+
+Gracefully shut down the Windows VM (ACPI / guest agent) and wait for it to
+power off (default: SHUTDOWN_TIMEOUT from the config, 120 s).
+
+  --force          hard power-off (virsh destroy). Like pulling the plug:
+                   OneDrive may lose in-flight uploads (they restart on next
+                   boot) and Windows may run a disk check.
+  --timeout SECS   how long to wait for a graceful shutdown
+  -h, --help       show this help
+USAGE
+}
+
+force=0
+timeout=""
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --force) force=1 ;;
+    --timeout)
+      [[ ${2:-} =~ ^[0-9]+$ ]] || die "--timeout needs a number of seconds"
+      timeout=$2; shift ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+load_config
+vm_check
+timeout=${timeout:-$SHUTDOWN_TIMEOUT}
+
+lock="${XDG_RUNTIME_DIR:-/tmp}/onedrive-sync.lock"
+if [[ -e $lock ]] && command -v flock >/dev/null 2>&1 && ! flock -n "$lock" true 2>/dev/null; then
+  warn "an 'onedrive-sync' run is in progress; it will report that the VM stopped"
+fi
+
+state=$(vm_state)
+if [[ $state == "shut off" ]]; then
+  ok "VM '$VM' is already shut off."
+  exit 0
+fi
+
+if ((force)); then
+  warn "forcing power-off of '$VM' (unsaved data inside the VM is lost; OneDrive resumes uploads on next boot)"
+  vsh destroy --domain "$VM" >/dev/null || die "virsh destroy failed"
+  ok "VM '$VM' powered off (forced)."
+  notify "OneDrive VM stopped" "'$VM' was forcibly powered off."
+  exit 0
+fi
+
+info "Shutting down '$VM' (waiting up to ${timeout}s)…"
+if vm_shutdown "$timeout"; then
+  ok "VM '$VM' is shut off."
+  notify "OneDrive VM stopped" "'$VM' shut down cleanly."
+else
+  die "'$VM' is still '$(vm_state)' after ${timeout}s. Check it with 'odvm', or use '$PROG --force'"
+fi

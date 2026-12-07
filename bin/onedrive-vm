@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# onedrive-vm (alias: odvm): start the VM if needed and open its window.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [--no-start]
+
+Start the Windows VM if it is shut off (resume it if paused), then open its
+console with virt-viewer (detached). Use this for setup and maintenance
+(OneDrive sign-in, Windows Update, Syncthing GUI…).
+
+Closing the viewer window does NOT stop the VM: use 'odx' for that.
+
+  --no-start   only open the viewer (it waits for the VM to come up)
+  -h, --help   show this help
+USAGE
+}
+
+start=1
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --no-start) start=0 ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+load_config
+need_cmd virt-viewer setsid
+[[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || die "no graphical session (DISPLAY/WAYLAND_DISPLAY unset)"
+vm_check
+if ((start)); then vm_ensure_running; fi
+
+setsid -f virt-viewer --connect "$LIBVIRT_URI" --wait "$VM" >/dev/null 2>&1 </dev/null
+info "Opened the console of '$VM'. The VM keeps running after you close it: stop it with 'odx'."

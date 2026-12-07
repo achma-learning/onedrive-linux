@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# onedrive-sync (alias: ods): one full sync round through the VM, then shut
+# the VM down again, but only if this run started it.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [--keep] [--quiet-secs N] [--max-wait N]
+
+Run one sync round:
+  1. start the Windows VM if it is off (OneDrive inside pulls/pushes cloud changes)
+  2. wait for the VM's Syncthing to connect to this host
+  3. trigger a rescan of ~/OneDrive
+  4. wait until both sides are settled: host idle with nothing needed, VM 100%
+     complete, no index change and no VM network traffic for QUIET_SECS
+  5. notify, then shut the VM down only if this run started it
+
+  --keep           leave the VM running at the end
+  --quiet-secs N   settle window in seconds (default: QUIET_SECS = $QUIET_SECS)
+  --max-wait N     give up after N seconds (default: MAX_WAIT = $MAX_WAIT);
+                   on timeout the VM is left running
+  -h, --help       show this help
+
+Exit codes: 0 synced, 1 error, 2 timed out, 130 interrupted.
+USAGE
+}
+
+load_config   # before parsing so --help can show the configured defaults
+keep=0
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --keep) keep=1 ;;
+    --quiet-secs | --max-wait)
+      [[ ${2:-} =~ ^[0-9]+$ ]] || die "$1 needs a number of seconds"
+      if [[ $1 == --quiet-secs ]]; then QUIET_SECS=$2; else MAX_WAIT=$2; fi
+      shift ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+need_cmd virsh curl jq flock
+# Single instance.
+lockdir=${XDG_RUNTIME_DIR:-/tmp}
+lockfile="$lockdir/onedrive-sync.lock"
+[[ $lockdir == /tmp ]] && lockfile="/tmp/onedrive-sync-$(id -u).lock"
+exec 9>"$lockfile"
+flock -n 9 || die "another onedrive-sync is already running"
+
+vm_check
+st_load_api_key
+st_ensure_up
+st_require_ids
+
+trap 'echo; warn "interrupted; VM left running (stop it with odx)"; exit 130' INT TERM
+
+started=$SECONDS
+deadline=$((SECONDS + MAX_WAIT))
+fmt_elapsed() { printf '%02d:%02d' $(( ($1) / 60 )) $(( ($1) % 60 )); }
+
+# progress LINE: rewrite one status line on a TTY, otherwise print once a minute.
+last_plain=-60
+progress() {
+  if ((IS_TTY)); then
+    printf '\r\e[K%s' "$1"
+  elif ((SECONDS - last_plain >= 60)); then
+    printf '%s\n' "$1"; last_plain=$SECONDS
+  fi
+}
+endline() { if ((IS_TTY)); then printf '\n'; fi; }
+
+timed_out() {
+  endline
+  notify -u critical "OneDrive sync timed out" \
+    "$1 after $((MAX_WAIT / 60)) min. VM '$VM' left running; check with 'odst'."
+  printf '%s%s:%s %s after %ss; VM left running.\n' "$C_RED" "$PROG" "$C_RESET" "$1" "$MAX_WAIT" >&2
+  exit 2
+}
+
+notify -u low "OneDrive sync started" "Syncing through VM '$VM'…"
+vm_ensure_running
+
+# --- 1. wait for the VM's Syncthing ---------------------------------------
+connect_progress() { progress "[$(fmt_elapsed $((SECONDS - started)))] waiting for the VM's Syncthing to connect…"; }
+if ! st_wait_connected $((deadline - SECONDS)) connect_progress; then
+  [[ $(vm_state) == running ]] || { endline; die "VM '$VM' stopped while waiting for it"; }
+  timed_out "the VM's Syncthing never connected"
+fi
+endline
+ok "VM's Syncthing connected."
+st_rescan || warn "rescan request failed (continuing)"
+
+# --- 2. wait until settled -------------------------------------------------
+# One snapshot per poll. SNAP holds compact JSON used both for the change
+# signature and for the "settled" test.
+snapshot() {
+  local status compl stats conn
+  status=$(api "/rest/db/status?folder=$FOLDER_Q") || return 1
+  compl=$(api "/rest/db/completion?folder=$FOLDER_Q&device=$DEVICE_Q") || return 1
+  stats=$(api /rest/stats/folder) || return 1
+  conn=$(api /rest/system/connections) || return 1
+  SNAP=$(jq -cn --argjson s "$status" --argjson c "$compl" --argjson st "$stats" \
+               --argjson cn "$conn" --arg f "$FOLDER_ID" --arg d "$VM_DEVICE_ID" '{
+      state: $s.state, need: $s.needTotalItems, files: $s.globalFiles,
+      bytes: $s.globalBytes, deleted: $s.globalDeleted, seq: $s.sequence,
+      completion: $c.completion, vmNeed: $c.needItems,
+      lastFile: ($st[$f].lastFile.at // ""),
+      connected: ($cn.connections[$d].connected // false)
+    }') || return 1
+}
+settled() {
+  jq -e '.state == "idle" and .need == 0 and .completion == 100 and .connected' \
+    <<<"$SNAP" >/dev/null
+}
+
+last_sig=""
+quiet_since=$SECONDS
+last_net=$(vm_net_bytes)
+last_net_t=$SECONDS
+while :; do
+  ((SECONDS < deadline)) || timed_out "not settled"
+  [[ $(vm_state) == running ]] || { endline; die "VM '$VM' stopped during the sync; nothing lost, run 'ods' again"; }
+
+  if ! snapshot; then sleep "$POLL_SECS"; continue; fi
+
+  # Syncthing index changed → restart the quiet window.
+  if [[ $SNAP != "$last_sig" ]]; then last_sig=$SNAP; quiet_since=$SECONDS; fi
+
+  # VM network traffic above NET_IDLE_KBPS (OneDrive up/downloading inside the
+  # VM, invisible to Syncthing until a file completes) → restart it too.
+  net=$(vm_net_bytes)
+  dt=$((SECONDS - last_net_t))
+  kbps=0
+  if ((dt > 0 && net >= last_net)); then kbps=$(( (net - last_net) / 1024 / dt )); fi
+  last_net=$net; last_net_t=$SECONDS
+  if ((NET_IDLE_KBPS > 0 && kbps > NET_IDLE_KBPS)); then quiet_since=$SECONDS; fi
+
+  read -r state need compl < <(jq -r '"\(.state) \(.need) \(.completion)"' <<<"$SNAP")
+  quiet=$((SECONDS - quiet_since))
+  progress "[$(fmt_elapsed $((SECONDS - started)))] host: $state, need $need | VM: $(printf '%.1f' "$compl")% | VM net ${kbps} KiB/s | quiet ${quiet}/${QUIET_SECS}s"
+
+  if settled && ((quiet >= QUIET_SECS)); then break; fi
+  sleep "$POLL_SECS"
+done
+endline
+
+read -r files bytes < <(jq -r '"\(.files) \(.bytes)"' <<<"$SNAP")
+summary="$files files, $(human_bytes "$bytes"), in $(fmt_elapsed $((SECONDS - started)))"
+ok "In sync: $summary"
+
+# --- 3. shut down only what we started ---------------------------------------
+if ((VM_STARTED_BY_US && !keep)); then
+  info "Shutting down '$VM' (this run started it)…"
+  if vm_shutdown "$SHUTDOWN_TIMEOUT"; then
+    ok "VM shut off."
+    notify "OneDrive synced" "$summary. VM shut down."
+  else
+    warn "VM did not shut down within ${SHUTDOWN_TIMEOUT}s; try 'odx' (or 'odx --force')"
+    notify -u critical "OneDrive synced, VM still running" "$summary. Shutdown timed out; run 'odx'."
+  fi
+else
+  why="--keep"; ((VM_STARTED_BY_US)) || why="it was already running"
+  info "VM '$VM' left running ($why). Stop it with 'odx'."
+  notify "OneDrive synced" "$summary. VM left running ($why)."
+fi
