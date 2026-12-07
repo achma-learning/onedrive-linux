@@ -1,0 +1,685 @@
+#!/usr/bin/env bash
+# onedrive-create-vm: create the Windows VM for OneDrive: choose an edition,
+# fetch + verify the ISO, install Windows fully unattended (default) and wait
+# until OneDrive, Syncthing and the guest agent are set up inside.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+# shellcheck source=../lib/editions.sh
+source "${SELF%/*}/../lib/editions.sh"
+
+TEMPLATE_DIR=$(readlink -f "${SELF%/*}/../templates")
+STIGNORE_FILE=$(readlink -f "${SELF%/*}/../syncthing/stignore")
+ISO_DIR=${ODL_ISO_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/onedrive-linux/iso}
+VIRTIO_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+READY_TIMEOUT=5400   # 90 min
+shopt -u patsub_replacement 2>/dev/null || true   # bash 5.2: '&' in ${x//p/r} must stay literal
+
+usage() {
+  cat <<EOF
+Usage: $PROG [--edition ID] [options]
+
+Create the OneDrive VM. By default Windows is installed fully unattended:
+local account + auto-login, virtio guest tools, OneDrive (official,
+Microsoft-signed), OneDrive policy fixes, Syncthing. Then this command waits
+(up to 90 min) for the VM to report READY.
+
+Editions (menu if --edition is omitted):
+  win10-iot-ltsc  Windows 10 IoT Enterprise LTSC 2021   (support → Jan 2032)  ISO auto-download
+  win11-iot-ltsc  Windows 11 IoT Enterprise LTSC 2024   (support → Oct 2034)  ISO auto-download  [default]
+  win11-ent       Windows 11 Enterprise                 (per release)          --iso required
+  win11-pro       Windows 11 Pro                        (rolling)              --iso required
+
+Media
+  --iso PATH                use this Windows ISO (required for win11-ent / win11-pro)
+  --iso-sha256 HEX          expected SHA-256 of the Windows ISO
+  --accept-unverified-iso   continue although the ISO hash can't be checked
+                            against a published value (see lib/editions.sh)
+  --virtio-iso PATH         use this virtio-win ISO instead of downloading it
+  --image-index N           Windows image index inside install.wim/esd
+
+Hardware
+  --name NAME               libvirt domain name (default: VM from config, $VM)
+  --ram MB  --vcpus N  --disk-gb N
+  --no-tpm                  no TPM 2.0 (only allowed for win11-iot-ltsc)
+
+Unattended install
+  --user NAME               Windows account name (asked if omitted)
+  --locale xx-YY            formats/system locale (default: host, else fr-FR)
+  --keyboard LAYOUT         e.g. fr, us, de, or a Windows input id 040c:0000040c
+                            (default: host, else fr)
+  --timezone TZ             IANA (Africa/Casablanca) or Windows ("Morocco Standard Time")
+                            (default: host, else Africa/Casablanca)
+  --ui-language xx-YY       Windows display language; must exist in the ISO (default en-US)
+  --hostname NAME           Windows computer name (default ONEDRIVE-VM)
+  --manual                  no unattended install: you click through Setup
+                            (a CD with the guest scripts is still attached)
+
+Other
+  --no-wait                 don't wait for READY (check later with odst)
+  --cleanup                 eject install media and delete the unattend files
+  --dry-run                 print the plan and the virt-install command only
+  -h, --help                show this help
+
+A valid Windows licence is required for every edition. No product key or
+activation tool is ever included or downloaded.
+EOF
+}
+
+# --------------------------------------------------------------------------
+# Arguments
+# --------------------------------------------------------------------------
+EDITION="" ISO_ARG="" ISO_SHA_ARG="" ACCEPT_UNVERIFIED=0 VIRTIO_ARG="" IMAGE_INDEX=""
+NAME_ARG="" RAM_ARG="" VCPUS_ARG="" DISK_ARG="" NO_TPM=0 MANUAL=0 NO_WAIT=0 DRY=0 CLEANUP_ONLY=0
+WIN_USER="" LOCALE_ARG="" KBD_ARG="" TZ_ARG="" UI_LANG="en-US" COMPUTER_NAME="ONEDRIVE-VM"
+
+need_val() { [[ -n ${2:-} ]] || die "$1 needs a value"; }
+while (($#)); do
+  case $1 in
+    --edition) need_val "$1" "${2:-}"; EDITION=$2; shift ;;
+    --iso) need_val "$1" "${2:-}"; ISO_ARG=$2; shift ;;
+    --iso-sha256) need_val "$1" "${2:-}"; ISO_SHA_ARG=${2,,}; shift ;;
+    --accept-unverified-iso) ACCEPT_UNVERIFIED=1 ;;
+    --virtio-iso) need_val "$1" "${2:-}"; VIRTIO_ARG=$2; shift ;;
+    --image-index) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--image-index needs a number"; IMAGE_INDEX=$2; shift ;;
+    --name) need_val "$1" "${2:-}"; NAME_ARG=$2; shift ;;
+    --ram) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--ram needs MB"; RAM_ARG=$2; shift ;;
+    --vcpus) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--vcpus needs a number"; VCPUS_ARG=$2; shift ;;
+    --disk-gb) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--disk-gb needs GB"; DISK_ARG=$2; shift ;;
+    --no-tpm) NO_TPM=1 ;;
+    --user) need_val "$1" "${2:-}"; WIN_USER=$2; shift ;;
+    --locale) need_val "$1" "${2:-}"; LOCALE_ARG=$2; shift ;;
+    --keyboard) need_val "$1" "${2:-}"; KBD_ARG=$2; shift ;;
+    --timezone) need_val "$1" "${2:-}"; TZ_ARG=$2; shift ;;
+    --ui-language) need_val "$1" "${2:-}"; UI_LANG=$2; shift ;;
+    --hostname) need_val "$1" "${2:-}"; COMPUTER_NAME=$2; shift ;;
+    --manual) MANUAL=1 ;;
+    --no-wait) NO_WAIT=1 ;;
+    --cleanup) CLEANUP_ONLY=1 ;;
+    -n | --dry-run) DRY=1 ;;
+    -h | --help) load_config; usage; exit 0 ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+load_config
+[[ -n $NAME_ARG ]] && VM=$NAME_ARG
+UNATTEND_DIR="$ISO_DIR/unattend-$VM"
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+step() { printf '\n%s==> %s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
+redwarn() { printf '%s%s%s\n' "$C_RED$C_BOLD" "$*" "$C_RESET" >&2; }
+xml_escape() {
+  local s=$1
+  s=${s//&/&amp;}; s=${s//</&lt;}; s=${s//>/&gt;}; s=${s//\"/&quot;}; s=${s//\'/&apos;}
+  printf '%s' "$s"
+}
+free_bytes() { df -PB1 "$1" 2>/dev/null | awk 'NR==2 { print $4 }'; }
+file_size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+
+# Follow redirects ourselves and force https on every hop (fedorapeople's
+# "stable" link redirects to plain http).
+https_resolve() {
+  local url=$1 next i
+  for ((i = 0; i < 8; i++)); do
+    next=$(curl -sS -I -o /dev/null -w '%{redirect_url}' --max-time 30 "$url") || return 1
+    if [[ -z $next ]]; then printf '%s\n' "$url"; return 0; fi
+    url=${next/#http:\/\//https://}
+  done
+  return 1
+}
+
+# download URL OUT [EXPECTED_SIZE]: resumable, https only, progress bar
+download() {
+  local url=$1 out=$2 size=${3:-} part="$2.part" have need avail
+  have=$(file_size "$part")
+  if [[ -n $size ]]; then
+    need=$((size - have))
+    avail=$(free_bytes "$(dirname "$out")")
+    if [[ -n $avail ]] && ((avail < need + 1073741824)); then
+      die "not enough free space in $(dirname "$out"): need $(human_bytes $((need + 1073741824))), have $(human_bytes "$avail")"
+    fi
+  fi
+  info "Downloading $(basename "$out")${size:+ ($(human_bytes "$size"))}"
+  info "  from $url"
+  curl -fL -C - --retry 5 --retry-delay 5 --proto =https --proto-redir =https -# -o "$part" "$url" ||
+    die "download failed (re-run to resume): $url"
+  local got
+  got=$(file_size "$part")
+  if [[ -n $size && $got != "$size" ]]; then
+    rm -f "$part"
+    die "downloaded size $got != expected $size: deleted, re-run to download again"
+  fi
+  mv -f "$part" "$out"
+}
+
+# sha256_cached FILE: hash, cached in FILE.sha256 (keyed by size + mtime)
+sha256_cached() {
+  local f=$1 c="$1.sha256" key h
+  key="$(file_size "$f") $(stat -c %Y "$f")"
+  if [[ -r $c ]] && [[ $(sed -n 2p "$c") == "$key" ]]; then sed -n 1p "$c"; return; fi
+  info "Computing SHA-256 of $(basename "$f") (takes a minute)…" >&2
+  h=$(sha256sum "$f" | awk '{print $1}')
+  printf '%s\n%s\n' "$h" "$key" >"$c"
+  printf '%s\n' "$h"
+}
+
+# --------------------------------------------------------------------------
+# Cleanup mode
+# --------------------------------------------------------------------------
+eject_install_media() {
+  local t
+  while read -r t; do
+    [[ -n $t ]] || continue
+    vsh change-media --domain "$VM" "$t" --eject --live --config >/dev/null 2>&1 ||
+      vsh change-media --domain "$VM" "$t" --eject --config >/dev/null 2>&1 || true
+  done < <(vsh domblklist --domain "$VM" --details 2>/dev/null | awk '$2 == "cdrom" { print $3 }')
+}
+cleanup_unattend() {
+  if [[ -d $UNATTEND_DIR ]]; then
+    rm -rf "$UNATTEND_DIR"
+    ok "deleted $UNATTEND_DIR (it contained the Windows password)"
+  fi
+}
+if ((CLEANUP_ONLY)); then
+  vm_check
+  eject_install_media
+  ok "install media ejected from '$VM'"
+  cleanup_unattend
+  exit 0
+fi
+
+# --------------------------------------------------------------------------
+# 1. Edition
+# --------------------------------------------------------------------------
+if [[ -z $EDITION ]]; then
+  if [[ -t 0 ]]; then
+    edition_menu
+    read -rp $'\nEdition [1-4, Enter = 2 (win11-iot-ltsc)]: ' choice
+    choice=${choice:-2}
+    [[ $choice =~ ^[1-4]$ ]] || die "invalid choice: $choice"
+    EDITION=${EDITION_IDS[$((choice - 1))]}
+  else
+    die "no terminal for the menu: pass --edition (${EDITION_IDS[*]})"
+  fi
+fi
+edition_load "$EDITION" || die "unknown edition '$EDITION' (choose: ${EDITION_IDS[*]})"
+if ((NO_TPM && !ED_TPM_OPTIONAL)); then
+  die "--no-tpm is only allowed for win11-iot-ltsc ($ED_NAME requires TPM 2.0)"
+fi
+((NO_TPM)) && ED_TPM=0
+if ((ED_ISO_REQUIRED)) && [[ -z $ISO_ARG ]]; then
+  msg="$ED_NAME needs --iso PATH (its ISO changes with every release). Get it officially: https://www.microsoft.com/software-download/windows11 (Pro) or your Volume Licensing / Azure Dev Tools for Teaching portal (Enterprise)."
+  if ((DRY)); then warn "$msg"; else die "$msg"; fi
+fi
+
+step "Edition: $ED_NAME ($ED_ID), support until $ED_SUPPORT"
+
+# --------------------------------------------------------------------------
+# 2. Preflight
+# --------------------------------------------------------------------------
+if ((DRY)); then
+  [[ -e /dev/kvm ]] || warn "/dev/kvm missing (run scripts/setup-host.sh)"
+  if command -v virsh >/dev/null 2>&1 && vsh uri >/dev/null 2>&1 && vsh dominfo --domain "$VM" >/dev/null 2>&1; then
+    warn "domain '$VM' already exists: a real run would refuse"
+  fi
+else
+  need_cmd virsh virt-install virt-viewer curl jq sha256sum xorriso setsid
+  [[ -e /dev/kvm ]] || die "/dev/kvm is missing: enable VT-x/AMD-V in the BIOS/UEFI and run scripts/setup-host.sh"
+  vsh uri >/dev/null 2>&1 || die "cannot connect to libvirt at $LIBVIRT_URI (run scripts/setup-host.sh, then log out and back in)"
+  if vsh dominfo --domain "$VM" >/dev/null 2>&1; then
+    die "a VM named '$VM' already exists. Use --name NEW, or remove it: virsh -c $LIBVIRT_URI undefine --nvram --remove-all-storage $VM"
+  fi
+fi
+
+# --------------------------------------------------------------------------
+# 3. Hardware sizing
+# --------------------------------------------------------------------------
+VCPUS=${VCPUS_ARG:-$ED_VCPUS}
+RAM_MB=${RAM_ARG:-$ED_RAM_MB}
+((RAM_MB >= ED_MIN_RAM_MB)) || die "$ED_NAME needs at least $ED_MIN_RAM_MB MB RAM (got $RAM_MB)"
+od_gb=0
+if [[ -d $ONEDRIVE_DIR ]]; then
+  od_bytes=$(du -sb "$ONEDRIVE_DIR" 2>/dev/null | awk '{print $1}')
+  od_gb=$(( (${od_bytes:-0} + 1073741823) / 1073741824 ))
+fi
+DISK_GB=${DISK_ARG:-$(( od_gb + 20 > ED_MIN_DISK_GB ? od_gb + 20 : ED_MIN_DISK_GB ))}
+((DISK_GB >= ED_MIN_DISK_GB)) || die "$ED_NAME needs a disk of at least $ED_MIN_DISK_GB GB (got $DISK_GB)"
+info "Hardware: $VCPUS vCPU, $RAM_MB MB RAM, ${DISK_GB} GB disk (thin qcow2; ~/OneDrive is ${od_gb} GB now), TPM 2.0: $( ((ED_TPM)) && echo yes || echo no), Secure Boot: $([[ $ED_FAMILY == win11 ]] && echo yes || echo no)"
+
+# --------------------------------------------------------------------------
+# 4. Windows ISO
+# --------------------------------------------------------------------------
+step "Windows ISO"
+if ((!DRY)); then mkdir -p "$ISO_DIR" || die "cannot create $ISO_DIR"; fi
+expected_sha=${ISO_SHA_ARG:-}
+if [[ -n $ISO_ARG ]]; then
+  WIN_ISO=$(readlink -f "$ISO_ARG" 2>/dev/null || printf '%s' "$ISO_ARG")
+  if ((!DRY)); then [[ -r $WIN_ISO ]] || die "ISO not found: $ISO_ARG"; fi
+  # a known file name gets the edition's expected hash (if one is recorded)
+  if [[ -z $expected_sha && -n $ED_ISO_FILE && $(basename "$WIN_ISO") == "$ED_ISO_FILE" ]]; then expected_sha=$ED_ISO_SHA256; fi
+elif [[ -n $ED_ISO_URL ]]; then
+  WIN_ISO="$ISO_DIR/$ED_ISO_FILE"
+  expected_sha=${expected_sha:-$ED_ISO_SHA256}
+  if ((DRY)); then
+    info "would download $ED_ISO_URL"
+    info "  → $WIN_ISO ($(human_bytes "$ED_ISO_SIZE"), resumable: curl -fL -C - --retry 5)"
+  elif [[ -e $WIN_ISO && $(file_size "$WIN_ISO") == "$ED_ISO_SIZE" ]]; then
+    ok "reusing $WIN_ISO"
+  else
+    download "$ED_ISO_URL" "$WIN_ISO" "$ED_ISO_SIZE"
+  fi
+else
+  WIN_ISO="<your-$ED_ID.iso: pass --iso>"
+fi
+
+# Integrity: mandatory
+if ((DRY)); then
+  if [[ -n $expected_sha ]]; then info "would verify SHA-256 = $expected_sha"
+  else warn "no published SHA-256 for this ISO: a real run prints the computed hash and needs --accept-unverified-iso"; fi
+else
+  actual_sha=$(sha256_cached "$WIN_ISO")
+  info "SHA-256: $actual_sha"
+  if [[ -n $expected_sha ]]; then
+    if [[ $actual_sha != "$expected_sha" ]]; then
+      if [[ -z $ISO_ARG ]]; then rm -f "$WIN_ISO" "$WIN_ISO.sha256"; fi
+      die "SHA-256 MISMATCH (expected $expected_sha).$([[ -z $ISO_ARG ]] && echo " The download was deleted.") Do not use this ISO."
+    fi
+    ok "SHA-256 matches the expected value"
+  else
+    redwarn "WARNING: no published SHA-256 exists to verify this ISO against."
+    redwarn "         It may not be genuine Microsoft media. Compare the hash above with your"
+    redwarn "         Volume Licensing / Visual Studio portal before trusting it."
+    ((ACCEPT_UNVERIFIED)) || die "refusing to continue: pass --accept-unverified-iso to accept this unverified ISO (or --iso-sha256 HEX)"
+    warn "continuing with an unverified ISO (--accept-unverified-iso)"
+  fi
+fi
+
+# --------------------------------------------------------------------------
+# 5. virtio-win ISO
+# --------------------------------------------------------------------------
+step "virtio-win drivers"
+if [[ -n $VIRTIO_ARG ]]; then
+  VIRTIO_ISO=$(readlink -f "$VIRTIO_ARG" 2>/dev/null || printf '%s' "$VIRTIO_ARG")
+  ((DRY)) || [[ -r $VIRTIO_ISO ]] || die "virtio ISO not found: $VIRTIO_ARG"
+else
+  VIRTIO_ISO="$ISO_DIR/virtio-win.iso"
+  if [[ -e $VIRTIO_ISO ]]; then
+    ok "reusing $VIRTIO_ISO"
+  elif ((DRY)); then
+    info "would download $VIRTIO_URL (https enforced on every redirect) → $VIRTIO_ISO"
+  else
+    url=$(https_resolve "$VIRTIO_URL") || die "cannot resolve $VIRTIO_URL"
+    download "$url" "$VIRTIO_ISO"
+  fi
+fi
+
+# --------------------------------------------------------------------------
+# 6. Image index inside install.wim/esd
+# --------------------------------------------------------------------------
+# Windows ISOs are UDF-only (the ISO-9660 layer holds just a README), so the
+# WIM is read from a read-only loop mount made by udisks (no root needed).
+list_images() {
+  local iso=$1 out dev mnt="" wim i rc=1
+  command -v udisksctl >/dev/null 2>&1 && command -v wiminfo >/dev/null 2>&1 || return 1
+  out=$(udisksctl loop-setup -r -f "$iso" --no-user-interaction 2>&1) || return 1
+  dev=$(grep -o '/dev/loop[0-9]*' <<<"$out" | head -n1)
+  [[ -n $dev ]] || return 1
+  for ((i = 0; i < 10; i++)); do            # the desktop may auto-mount it
+    mnt=$(findmnt -nro TARGET --source "$dev" 2>/dev/null | head -n1 || true)
+    [[ -n $mnt ]] && break
+    sleep 0.5
+  done
+  if [[ -z $mnt ]]; then
+    out=$(udisksctl mount -b "$dev" -o ro --no-user-interaction 2>&1) &&
+      mnt=$(sed -n 's/^Mounted .* at \(.*\)$/\1/p' <<<"$out" | sed 's/\.$//')
+  fi
+  for wim in "$mnt/sources/install.wim" "$mnt/sources/install.esd"; do
+    if [[ -n $mnt && -r $wim ]]; then
+      wiminfo "$wim" 2>/dev/null | awk '
+        function flush() { if (idx != "") print idx "\t" ed "\t" name; idx = ""; ed = ""; name = "" }
+        /^Index:/      { flush(); idx = $2 }
+        /^Name:/       { sub(/^Name:[ \t]+/, ""); name = $0 }
+        /^Edition ID:/ { ed = $3 }
+        END            { flush() }' && rc=0
+      break
+    fi
+  done
+  udisksctl unmount -b "$dev" --no-user-interaction >/dev/null 2>&1 || true
+  udisksctl loop-delete -b "$dev" --no-user-interaction >/dev/null 2>&1 || true
+  return $rc
+}
+
+step "Windows image"
+IMAGE_KEY=/IMAGE/NAME IMAGE_VALUE=$ED_IMAGE_NAME
+if [[ -n $IMAGE_INDEX ]]; then
+  IMAGE_KEY=/IMAGE/INDEX IMAGE_VALUE=$IMAGE_INDEX
+  info "using image index $IMAGE_INDEX (--image-index)"
+elif ((DRY)); then
+  info "would list the images with udisksctl + wiminfo and pick Edition ID '$ED_EDITIONID'"
+elif images=$(list_images "$WIN_ISO") && [[ -n $images ]]; then
+  info "Images in the ISO:"
+  while IFS=$'\t' read -r i e n; do printf '    %2s  %-20s %s\n' "$i" "$e" "$n"; done <<<"$images"
+  match=$(awk -F'\t' -v e="$ED_EDITIONID" '$2 == e { print $1; exit }' <<<"$images")
+  count=$(grep -c . <<<"$images")
+  if [[ -n $match ]]; then
+    IMAGE_KEY=/IMAGE/INDEX IMAGE_VALUE=$match
+    ok "selected index $match (Edition ID $ED_EDITIONID)"
+  elif ((count == 1)); then
+    IMAGE_KEY=/IMAGE/INDEX IMAGE_VALUE=1
+    warn "the only image is not '$ED_EDITIONID' (edition mismatch?): installing it anyway"
+  else
+    die "no image with Edition ID '$ED_EDITIONID' in this ISO: wrong ISO for $ED_NAME? Pick one with --image-index N"
+  fi
+else
+  warn "could not list the images (needs udisksctl + wiminfo in a desktop session): selecting by name '$ED_IMAGE_NAME'"
+fi
+
+# --------------------------------------------------------------------------
+# 7. Answer file + guest scripts CD
+# --------------------------------------------------------------------------
+host_locale() {
+  local l=${LC_ALL:-${LANG:-}}
+  l=${l%%.*}
+  if [[ $l =~ ^[a-z]{2,3}_[A-Z]{2}$ ]]; then printf '%s' "${l/_/-}"; else printf 'fr-FR'; fi
+}
+host_layout() {
+  local l=""
+  if command -v localectl >/dev/null 2>&1; then
+    l=$(localectl status 2>/dev/null | sed -n 's/.*X11 Layout: *\([a-z]*\).*/\1/p' | head -n1)
+  fi
+  [[ -z $l && -r /etc/default/keyboard ]] && l=$(sed -n 's/^XKBLAYOUT="\{0,1\}\([a-z]*\).*/\1/p' /etc/default/keyboard)
+  printf '%s' "${l:-fr}"
+}
+# XKB layout → Windows input locale
+kbd_to_windows() {
+  case $1 in
+    *:*) printf '%s' "$1" ;;
+    fr) printf '040c:0000040c' ;;   us) printf '0409:00000409' ;;
+    gb | uk) printf '0809:00000809' ;; de) printf '0407:00000407' ;;
+    be) printf '080c:0000080c' ;;   ch) printf '100c:0000100c' ;;
+    es) printf '0c0a:0000040a' ;;   it) printf '0410:00000410' ;;
+    pt) printf '0816:00000816' ;;   br) printf '0416:00010416' ;;
+    ca) printf '0c0c:00001009' ;;   nl) printf '0413:00020409' ;;
+    ara | ma) printf '1801:00000401' ;;
+    *) return 1 ;;
+  esac
+}
+host_tz() {
+  local z=""
+  command -v timedatectl >/dev/null 2>&1 && z=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+  [[ -z $z && -r /etc/timezone ]] && z=$(</etc/timezone)
+  [[ -z $z && -L /etc/localtime ]] && z=$(readlink /etc/localtime | sed 's|.*zoneinfo/||')
+  printf '%s' "$z"
+}
+# IANA → Windows time zone id (common zones; pass a Windows id directly for others)
+tz_to_windows() {
+  case $1 in
+    *"Standard Time" | UTC | "Coordinated Universal Time") printf '%s' "$1" ;;
+    Africa/Casablanca | Africa/El_Aaiun) printf 'Morocco Standard Time' ;;
+    Africa/Algiers | Africa/Tunis | Africa/Lagos) printf 'W. Central Africa Standard Time' ;;
+    Africa/Cairo) printf 'Egypt Standard Time' ;;
+    Europe/Paris | Europe/Brussels | Europe/Madrid | Europe/Copenhagen) printf 'Romance Standard Time' ;;
+    Europe/Berlin | Europe/Amsterdam | Europe/Rome | Europe/Vienna | Europe/Zurich | Europe/Stockholm | Europe/Oslo | Europe/Luxembourg)
+      printf 'W. Europe Standard Time' ;;
+    Europe/London | Europe/Dublin | Europe/Lisbon) printf 'GMT Standard Time' ;;
+    Europe/Athens | Europe/Bucharest) printf 'GTB Standard Time' ;;
+    Europe/Istanbul) printf 'Turkey Standard Time' ;;
+    Asia/Riyadh | Asia/Kuwait | Asia/Qatar) printf 'Arab Standard Time' ;;
+    Asia/Dubai) printf 'Arabian Standard Time' ;;
+    America/New_York | America/Toronto | America/Montreal) printf 'Eastern Standard Time' ;;
+    America/Chicago) printf 'Central Standard Time' ;;
+    America/Denver) printf 'Mountain Standard Time' ;;
+    America/Los_Angeles | America/Vancouver) printf 'Pacific Standard Time' ;;
+    Etc/UTC | Etc/GMT) printf 'UTC' ;;
+    *) return 1 ;;
+  esac
+}
+
+LOCALE=${LOCALE_ARG:-$(host_locale)}
+[[ $LOCALE =~ ^[a-z]{2,3}-[A-Z]{2}$ ]] || die "--locale must look like fr-FR (got '$LOCALE')"
+layout=${KBD_ARG:-$(host_layout)}
+INPUT_LOCALE=$(kbd_to_windows "$layout") || { warn "unknown keyboard layout '$layout': using French (fr)"; INPUT_LOCALE=$(kbd_to_windows fr); }
+tz_src=${TZ_ARG:-$(host_tz)}
+TIMEZONE=$(tz_to_windows "${tz_src:-Africa/Casablanca}") || {
+  warn "time zone '$tz_src' not in the built-in map: using Africa/Casablanca (pass --timezone \"<Windows id>\" to override)"
+  TIMEZONE='Morocco Standard Time'
+}
+[[ $COMPUTER_NAME =~ ^[A-Za-z0-9-]{1,15}$ ]] || die "--hostname: 1-15 letters, digits or '-'"
+
+ask_account() {
+  local def pw2
+  def=$(printf '%s' "${USER:-student}" | tr -cd 'A-Za-z0-9._-' | cut -c1-20)
+  if [[ -z $WIN_USER ]]; then
+    if ((DRY)) || [[ ! -t 0 ]]; then WIN_USER=${def:-student}
+    else read -rp "Windows account name [${def:-student}]: " WIN_USER; WIN_USER=${WIN_USER:-${def:-student}}; fi
+  fi
+  [[ $WIN_USER =~ ^[A-Za-z][A-Za-z0-9._-]{0,19}$ ]] || die "invalid Windows user name '$WIN_USER' (letters, digits, . _ -, max 20)"
+  case ${WIN_USER,,} in administrator | guest | defaultaccount | wdagutilityaccount | system)
+    die "'$WIN_USER' is reserved by Windows" ;;
+  esac
+  if ((DRY)); then WIN_PASS='********'; return; fi
+  [[ -t 0 ]] || die "a terminal is needed to type the Windows password"
+  while :; do
+    read -rsp "Password for Windows user '$WIN_USER' (used for auto-login, never stored by onedrive-linux): " WIN_PASS; echo
+    ((${#WIN_PASS} >= 4)) || { warn "use at least 4 characters"; continue; }
+    read -rsp "Repeat password: " pw2; echo
+    [[ $WIN_PASS == "$pw2" ]] && break
+    warn "passwords differ, try again"
+  done
+}
+
+render_unattend() { # OUT_FILE
+  local xml
+  xml=$(<"$TEMPLATE_DIR/autounattend.xml")
+  xml=${xml//@@UI_LANG@@/$(xml_escape "$UI_LANG")}
+  xml=${xml//@@INPUT_LOCALE@@/$(xml_escape "$INPUT_LOCALE")}
+  xml=${xml//@@LOCALE@@/$(xml_escape "$LOCALE")}
+  xml=${xml//@@DRV@@/$ED_DRV}
+  xml=${xml//@@IMAGE_KEY@@/$(xml_escape "$IMAGE_KEY")}
+  xml=${xml//@@IMAGE_VALUE@@/$(xml_escape "$IMAGE_VALUE")}
+  xml=${xml//@@COMPUTER_NAME@@/$(xml_escape "$COMPUTER_NAME")}
+  xml=${xml//@@TIMEZONE@@/$(xml_escape "$TIMEZONE")}
+  xml=${xml//@@USER@@/$(xml_escape "$WIN_USER")}
+  xml=${xml//@@PASSWORD@@/$(xml_escape "$WIN_PASS")}
+  [[ $xml != *@@*@@* ]] || die "internal error: unfilled placeholder in autounattend.xml"
+  (umask 077; printf '%s\n' "$xml" >"$1")
+}
+
+copy_guest_scripts() { # DIR
+  mkdir -p "$1/onedrive-linux"
+  cp "$TEMPLATE_DIR"/*.ps1 "$1/onedrive-linux/"
+  cp "$STIGNORE_FILE" "$1/onedrive-linux/stignore"
+  jq -n --arg e "$ED_ID" --arg n "$ED_NAME" '{edition: $e, name: $n}' >"$1/onedrive-linux/edition.json"
+}
+
+UNATTEND_ISO=""
+step "Answer file"
+if ((MANUAL)); then
+  info "--manual: no answer file. A CD with the guest scripts is attached; after Windows is"
+  info "installed run D:\\onedrive-linux\\postinstall.ps1 as administrator (see docs)."
+  if ((!DRY)); then
+    install -d -m 0700 "$UNATTEND_DIR"
+    src=$(mktemp -d "$UNATTEND_DIR/src.XXXXXX")
+    copy_guest_scripts "$src"
+    xorriso -as mkisofs -quiet -J -joliet-long -r -V ODL_SCRIPTS -o "$UNATTEND_DIR/scripts.iso" "$src"
+    rm -rf "$src"
+    UNATTEND_ISO="$UNATTEND_DIR/scripts.iso"
+  else
+    UNATTEND_ISO="$UNATTEND_DIR/scripts.iso"
+  fi
+else
+  ask_account
+  info "Account: $WIN_USER (local administrator, auto-login), computer name $COMPUTER_NAME"
+  info "Locale $LOCALE, keyboard $INPUT_LOCALE, time zone '$TIMEZONE', display language $UI_LANG"
+  info "Image: $IMAGE_KEY = $IMAGE_VALUE, drivers: viostor/NetKVM \\$ED_DRV\\amd64"
+  if ((DRY)); then
+    tmpx=$(mktemp)
+    render_unattend "$tmpx"
+    if command -v xmllint >/dev/null 2>&1; then
+      xmllint --noout "$tmpx" && ok "rendered autounattend.xml is well-formed XML"
+    fi
+    rm -f "$tmpx"
+    UNATTEND_ISO="$UNATTEND_DIR/autounattend.iso"
+  else
+    install -d -m 0700 "$UNATTEND_DIR"
+    src=$(mktemp -d "$UNATTEND_DIR/src.XXXXXX")
+    trap 'rm -rf "$src"' EXIT
+    render_unattend "$src/autounattend.xml"
+    copy_guest_scripts "$src"
+    xorriso -as mkisofs -quiet -J -joliet-long -r -V ODL_UNATTEND -o "$UNATTEND_DIR/autounattend.iso" "$src"
+    chmod 0600 "$UNATTEND_DIR/autounattend.iso"
+    rm -rf "$src"; trap - EXIT
+    UNATTEND_ISO="$UNATTEND_DIR/autounattend.iso"
+    ok "answer-file CD: $UNATTEND_ISO (deleted after install)"
+  fi
+  unset WIN_PASS
+fi
+
+# --------------------------------------------------------------------------
+# 8. qemu needs to traverse to the ISOs (home dirs are often 0700)
+# --------------------------------------------------------------------------
+qemu_user() {
+  local u
+  u=$(sed -n 's/^[[:space:]]*user[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/libvirt/qemu.conf 2>/dev/null | tail -n1)
+  for u in $u qemu libvirt-qemu; do
+    getent passwd "$u" >/dev/null 2>&1 && { printf '%s' "$u"; return 0; }
+  done
+  return 1
+}
+grant_qemu_access() {
+  [[ $LIBVIRT_URI == qemu:///system ]] || return 0
+  local qu f d
+  qu=$(qemu_user) || return 0
+  command -v setfacl >/dev/null 2>&1 || { warn "setfacl missing: qemu may not be able to read the ISOs under \$HOME"; return 0; }
+  for f in "$@"; do
+    d=$(dirname "$f")
+    while [[ $d != / && -n $d ]]; do
+      if [[ -O $d ]]; then setfacl -m "u:$qu:x" "$d" 2>/dev/null || true; fi
+      d=$(dirname "$d")
+    done
+  done
+}
+
+# --------------------------------------------------------------------------
+# 9. virt-install
+# --------------------------------------------------------------------------
+print_cmd() {
+  local a
+  printf '  virt-install'
+  for a in "$@"; do
+    if [[ $a == --* ]]; then printf ' \\\n    %s' "$a"
+    elif [[ $a =~ ^[A-Za-z0-9_./:=,@+-]+$ ]]; then printf ' %s' "$a"
+    else printf " '%s'" "${a//\'/\'\\\'\'}"; fi
+  done
+  printf '\n'
+}
+
+step "virt-install"
+SB_EXPLICIT=0
+edition_virt_install_args
+if ((DRY)); then
+  print_cmd "${VI_ARGS[@]}"
+  if [[ $ED_FAMILY == win11 ]]; then
+    info "If firmware autoselect fails, it is retried with explicit OVMF files:"
+    if pair=$(ovmf_sb_pair); then
+      info "  --boot loader=${pair%%:*},loader.readonly=yes,loader.type=pflash,loader.secure=yes,nvram.template=${pair#*:} --features smm.state=on"
+    else
+      info "  --boot loader=<OVMF_CODE*.secboot.fd>,loader.secure=yes,nvram.template=<OVMF_VARS*.ms.fd> --features smm.state=on"
+    fi
+  fi
+  info "Unattended: Enter is sent to the VM for 25 s (\"Press any key to boot from CD\"), then"
+  info "the guest agent is polled for C:\\onedrive-linux\\READY (max 90 min)."
+  ok "dry run complete: nothing was changed"
+  exit 0
+fi
+
+grant_qemu_access "$WIN_ISO" "$VIRTIO_ISO" ${UNATTEND_ISO:+"$UNATTEND_ISO"}
+info "Creating '$VM'…"
+if ! vi_out=$(virt-install "${VI_ARGS[@]}" 2>&1); then
+  printf '%s\n' "$vi_out" >&2
+  if [[ $ED_FAMILY == win11 ]] && grep -qiE 'firmware|feature|loader|secure|nvram' <<<"$vi_out"; then
+    warn "firmware autoselect failed: retrying with explicit Secure Boot OVMF files"
+    SB_EXPLICIT=1
+    edition_virt_install_args || die "no Secure Boot OVMF firmware found: install edk2-ovmf (Fedora) / ovmf (Debian)"
+    virt-install "${VI_ARGS[@]}" || die "virt-install failed (see above)"
+  else
+    die "virt-install failed (see above)"
+  fi
+else
+  printf '%s\n' "$vi_out"
+fi
+[[ -n $NAME_ARG ]] && conf_set VM "$VM"
+
+# Windows install media always asks "Press any key to boot from CD or DVD".
+if ((!MANUAL)); then
+  ( for ((i = 0; i < 25; i++)); do vsh send-key --domain "$VM" KEY_ENTER >/dev/null 2>&1 || true; sleep 1; done ) &
+fi
+if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v virt-viewer >/dev/null 2>&1; then
+  setsid -f virt-viewer --connect "$LIBVIRT_URI" --wait "$VM" >/dev/null 2>&1 </dev/null
+  info "Opened the VM console (you can watch, no input needed)."
+fi
+
+if ((MANUAL)); then
+  cat <<EOF
+
+Manual install: in the console, press a key to boot the DVD and install Windows
+(load the disk driver from the virtio CD: viostor\\$ED_DRV\\amd64). Then follow
+docs/windows-vm-setup.md, "Manual flow". When done: $PROG --cleanup
+EOF
+  exit 0
+fi
+if ((NO_WAIT)); then
+  info "Not waiting (--no-wait). Check progress with: odst   Clean up afterwards: $PROG --cleanup"
+  exit 0
+fi
+
+# --------------------------------------------------------------------------
+# 10. Wait for READY
+# --------------------------------------------------------------------------
+step "Installing Windows + OneDrive + Syncthing (unattended, up to 90 min)"
+start=$SECONDS
+failed_shown=""
+while :; do
+  elapsed=$((SECONDS - start))
+  ((elapsed < READY_TIMEOUT)) || { echo; die "not READY after 90 min. Look at the console (odvm) and C:\\onedrive-linux\\postinstall.log"; }
+  st=$(vm_state)
+  if [[ $st == "shut off" ]]; then
+    echo; warn "the VM powered off during setup: starting it again"
+    vsh start --domain "$VM" >/dev/null || die "could not restart '$VM'"
+  fi
+  phase="Windows Setup running (no guest agent yet)"
+  if ga_ping; then
+    if ga_file_exists 'C:\onedrive-linux\READY'; then echo; break; fi
+    phase="Windows installed, post-install running (guest tools, OneDrive, Syncthing)"
+    if ga_file_exists 'C:\onedrive-linux\FAILED'; then
+      ga_exec 30 cmd.exe /c 'type C:\onedrive-linux\FAILED' || true
+      if [[ $GA_OUT != "$failed_shown" ]]; then
+        echo; warn "post-install steps failed: ${GA_OUT//$'\n'/ } (retried at next logon; log: C:\\onedrive-linux\\postinstall.log)"
+        failed_shown=$GA_OUT
+      fi
+    fi
+  fi
+  if ((IS_TTY)); then printf '\r\e[K  [%02d:%02d] %s' $((elapsed / 60)) $((elapsed % 60)) "$phase"
+  else printf '  [%02d:%02d] %s\n' $((elapsed / 60)) $((elapsed % 60)) "$phase"; fi
+  sleep 20
+done
+
+ok "VM '$VM' is READY ($ED_NAME), rebooting once."
+eject_install_media
+cleanup_unattend
+notify "OneDrive VM ready" "$ED_NAME installed in '$VM'. Next: sign in to OneDrive (odvm), then run odpair."
+cat <<EOF
+
+${C_BOLD}Next steps${C_RESET}
+  1. odvm      open the VM, sign in to OneDrive with your university account
+               (choose "No, sign in to this app only" if asked to manage the device)
+  2. odpair    pair Syncthing between the VM and ~/OneDrive (one time)
+  3. onedrive  or  ods   to sync
+
+The ISOs stay cached in $ISO_DIR (~$(human_bytes "$(du -sb "$ISO_DIR" 2>/dev/null | awk '{print $1}')")); delete them to free space.
+EOF

@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# onedrive-status (alias: odst): VM state + Syncthing sync progress.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG
+
+Show the VM state, whether the VM's Syncthing is connected, the folder state,
+what each side still needs, and the last synced file. Read-only.
+
+  -h, --help   show this help
+USAGE
+}
+case ${1:-} in
+  -h | --help) usage; exit 0 ;;
+  "") ;;
+  *) usage >&2; die "unknown argument: $1" ;;
+esac
+
+load_config
+row() { printf '  %-20s %s\n' "$1" "$2"; }
+good() { printf '%s%s%s' "$C_GREEN" "$*" "$C_RESET"; }
+bad()  { printf '%s%s%s' "$C_RED" "$*" "$C_RESET"; }
+meh()  { printf '%s%s%s' "$C_YELLOW" "$*" "$C_RESET"; }
+
+printf '%sOneDrive on Linux%s  %s(config: %s)%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$ODL_CONFIG" "$C_RESET"
+
+# --- local folder --------------------------------------------------------
+if [[ -d $ONEDRIVE_DIR ]]; then
+  row "Local folder:" "$ONEDRIVE_DIR"
+else
+  row "Local folder:" "$(bad "missing: $ONEDRIVE_DIR")"
+fi
+
+# --- VM ---------------------------------------------------------------------
+if ! command -v virsh >/dev/null 2>&1; then
+  row "VM ($VM):" "$(bad "virsh not installed")"
+elif ! vsh uri >/dev/null 2>&1; then
+  row "VM ($VM):" "$(bad "cannot reach libvirt at $LIBVIRT_URI")"
+else
+  state=$(vm_state)
+  case $state in
+    running) row "VM ($VM):" "$(good running)" ;;
+    "shut off") row "VM ($VM):" "shut off" ;;
+    "") row "VM ($VM):" "$(bad "not found") (create it: onedrive-create-vm)" ;;
+    *) row "VM ($VM):" "$(meh "$state")" ;;
+  esac
+  if [[ -n $state ]]; then
+    ed=$(vm_edition)
+    if [[ -n $ed ]] && source "${SELF%/*}/../lib/editions.sh" && edition_load "$ed"; then
+      row "Edition:" "$ED_NAME (support until $ED_SUPPORT)"
+    else
+      row "Edition:" "unknown (not created by onedrive-create-vm)"
+    fi
+  fi
+  if vsh net-info default 2>/dev/null | grep -qE '^Active:[[:space:]]+yes'; then
+    row "Network 'default':" "$(good active)"
+  else
+    row "Network 'default':" "$(bad inactive) (virsh -c $LIBVIRT_URI net-start default)"
+  fi
+  if [[ $state == running ]] && command -v jq >/dev/null 2>&1; then
+    if ga_ping; then
+      row "Guest agent:" "$(good responding)"
+      if ga_exec 30 tasklist.exe /FI "IMAGENAME eq OneDrive.exe" /NH /FO CSV && [[ $GA_OUT == *OneDrive.exe* ]]; then
+        row "OneDrive in VM:" "$(good running)"
+      else
+        row "OneDrive in VM:" "$(bad "not running") (try: odfix)"
+      fi
+    else
+      row "Guest agent:" "$(meh "not responding") (booting, or qemu-guest-agent missing)"
+    fi
+  fi
+fi
+if [[ -e /dev/kvm ]]; then row "KVM:" "$(good "/dev/kvm OK")"; else row "KVM:" "$(bad "/dev/kvm missing") (enable VT-x/AMD-V, scripts/setup-host.sh)"; fi
+
+# --- Android (optional Waydroid) ---------------------------------------------
+# shellcheck source=../lib/waydroid.sh
+source "${SELF%/*}/../lib/waydroid.sh"
+if wd_installed; then
+  if ! wd_initialized; then
+    row "Android:" "$(meh "Waydroid installed, not initialised") (install-waydroid.sh)"
+  else
+    if wd_container_active; then cst=$(good running); else cst="stopped (started on demand by oda)"; fi
+    sess=$(wd_status_field Session); vendor=$(wd_status_field "Vendor type")
+    case $sess in
+      RUNNING) sst="$(good RUNNING) ($(wd_status_field Container))" ;;
+      "") sst=$(meh unknown) ;;
+      *) sst=$sess ;;
+    esac
+    row "Android container:" "$cst"
+    row "Android session:" "$sst${vendor:+, vendor $vendor}"
+    if wd_share_mounted; then
+      if [[ $sess == RUNNING ]]; then row "Android share:" "$(good mounted) (Internal storage/OneDrive)"
+      else row "Android share:" "$(bad "mounted but no session") (stale: run odax)"; fi
+    else
+      row "Android share:" "not mounted"
+    fi
+  fi
+fi
+
+# --- Syncthing --------------------------------------------------------------
+if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  row "Syncthing:" "$(bad "curl/jq missing")"; exit 0
+fi
+if [[ -z $ST_API_KEY ]]; then
+  ( st_load_api_key ) 2>/dev/null || { row "Syncthing:" "$(bad "no API key found")"; exit 0; }
+  st_load_api_key
+fi
+if ! st_ping; then
+  row "Syncthing (host):" "$(bad "not answering at $ST_URL")"; exit 0
+fi
+ver=$(api /rest/system/version 2>/dev/null | jq -r '.version // "?"' 2>/dev/null) || ver='?'
+row "Syncthing (host):" "$(good up) ($ver)"
+
+FOLDER_Q=$(uri_encode "$FOLDER_ID")
+if status=$(api "/rest/db/status?folder=$FOLDER_Q" 2>/dev/null); then
+  read -r fstate need needb files bytes < <(jq -r \
+    '"\(.state) \(.needTotalItems) \(.needBytes) \(.globalFiles) \(.globalBytes)"' <<<"$status")
+  case $fstate in
+    idle) s=$(good idle) ;;
+    error | "") s=$(bad "${fstate:-unknown}") ;;
+    *) s=$(meh "$fstate") ;;
+  esac
+  row "Folder '$FOLDER_ID':" "$s, $files files, $(human_bytes "$bytes")"
+  if ((need == 0)); then row "Host needs:" "$(good "nothing")"
+  else row "Host needs:" "$(meh "$need items ($(human_bytes "$needb"))")"; fi
+else
+  row "Folder '$FOLDER_ID':" "$(bad "not configured on the host")"
+fi
+
+if [[ -z $VM_DEVICE_ID ]]; then
+  row "VM device:" "$(meh "VM_DEVICE_ID not set in config")"
+else
+  DEVICE_Q=$(uri_encode "$VM_DEVICE_ID")
+  conn=$(api /rest/system/connections 2>/dev/null | jq -c --arg d "$VM_DEVICE_ID" '.connections[$d] // {}' 2>/dev/null) || conn='{}'
+  if jq -e '.connected == true' <<<"$conn" >/dev/null; then
+    row "VM device:" "$(good connected) ($(jq -r '.address // "?"' <<<"$conn"))"
+  else
+    seen=$(api /rest/stats/device 2>/dev/null | jq -r --arg d "$VM_DEVICE_ID" '.[$d].lastSeen // ""' 2>/dev/null) || seen=''
+    if [[ -n $seen && $seen != 1970-* ]] && ts=$(date -d "$seen" +%s 2>/dev/null); then
+      row "VM device:" "$(meh disconnected) (last seen $(human_age "$ts"))"
+    else
+      row "VM device:" "$(meh disconnected)"
+    fi
+  fi
+  if compl=$(api "/rest/db/completion?folder=$FOLDER_Q&device=$DEVICE_Q" 2>/dev/null); then
+    read -r pct vneed < <(jq -r '"\(.completion) \(.needItems)"' <<<"$compl")
+    pct=$(printf '%.1f' "$pct")
+    if [[ $pct == 100.0 ]]; then row "VM completion:" "$(good "100%")"
+    else row "VM completion:" "$(meh "$pct%") ($vneed items to send)"; fi
+  fi
+fi
+
+last=$(api /rest/stats/folder 2>/dev/null | jq -c --arg f "$FOLDER_ID" '.[$f].lastFile // {}' 2>/dev/null) || last='{}'
+lf=$(jq -r '.filename // ""' <<<"$last")
+at=$(jq -r '.at // ""' <<<"$last")
+if [[ -n $lf ]] && ts=$(date -d "$at" +%s 2>/dev/null); then
+  row "Last synced file:" "$lf ($(date -d "@$ts" '+%Y-%m-%d %H:%M'), $(human_age "$ts"))"
+else
+  row "Last synced file:" "none yet"
+fi

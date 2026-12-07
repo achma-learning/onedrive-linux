@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# onedrive: start the Windows VM headless (OneDrive + live Syncthing sync) and
+# open the local folder right away. The VM is left running.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+
+CONNECT_TIMEOUT=180
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [--no-open] [SUBPATH]
+
+Start OneDrive: boot the Windows VM headless if it is off (resume it if it is
+paused), open ~/OneDrive[/SUBPATH] immediately (local files are always usable),
+and, in the background, wait up to ${CONNECT_TIMEOUT}s for the VM's Syncthing to
+connect, trigger a rescan and notify you that live sync is on.
+
+The VM keeps running afterwards. Stop it with 'odx', or use 'ods' for a single
+sync round that shuts the VM down when finished.
+
+  --no-open    only start the VM + live sync, do not open the folder
+  -h, --help   show this help
+USAGE
+}
+
+# Internal: background half, run detached via setsid.
+bg_wait_connected() {
+  load_config
+  need_cmd curl jq virsh
+  st_load_api_key
+  st_ensure_up
+  st_require_ids
+  if st_wait_connected "$CONNECT_TIMEOUT"; then
+    st_rescan || true
+    notify "OneDrive running: live sync on" \
+      "VM '$VM' is connected; changes in $ONEDRIVE_DIR sync both ways while it runs."
+  else
+    notify -u critical "OneDrive: VM not connected" \
+      "VM '$VM' did not connect to Syncthing within ${CONNECT_TIMEOUT}s. Run 'odst' for details."
+  fi
+}
+
+open=1
+sub=""
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --no-open) open=0 ;;
+    --bg-wait) bg_wait_connected; exit 0 ;;   # internal
+    --) shift; sub=${1:-}; break ;;
+    -*) usage >&2; die "unknown option: $1" ;;
+    *) sub=$1 ;;
+  esac
+  shift
+done
+
+load_config
+# Resolve the folder first so a typo fails before anything is started.
+if ((open)); then target=$(onedrive_path "$sub"); fi
+
+vm_check
+vm_ensure_running
+
+if ((open)); then open_detached "$target"; fi
+
+if [[ -n $VM_DEVICE_ID ]]; then
+  setsid -f "$SELF" --bg-wait >/dev/null 2>&1 </dev/null
+  info "Waiting in the background for the VM's Syncthing (you'll get a notification)."
+else
+  warn "VM_DEVICE_ID is empty in $ODL_CONFIG: cannot confirm live sync"
+fi
+info "VM '$VM' stays on. Stop it with 'odx', or run 'ods' for a sync that shuts it down at the end."

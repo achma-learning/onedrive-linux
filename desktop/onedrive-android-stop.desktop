@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Stop Android
+Comment=Unmount OneDrive from Android and stop Waydroid (frees its RAM)
+Exec=@HOME@/.local/bin/onedrive-android-stop
+Icon=process-stop
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+Keywords=android;waydroid;stop;

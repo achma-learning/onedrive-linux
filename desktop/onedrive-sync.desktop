@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OneDrive Sync
+Comment=Run one sync round, then shut the VM down if it was off
+Exec=@HOME@/.local/bin/onedrive-sync
+Icon=view-refresh
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=false
+Keywords=onedrive;sync;syncthing;

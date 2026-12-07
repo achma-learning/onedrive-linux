@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OneDrive Android
+Comment=Start Android apps (Waydroid) with ~/OneDrive inside
+Exec=@HOME@/.local/bin/onedrive-android
+Icon=waydroid
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+Keywords=android;waydroid;onedrive;

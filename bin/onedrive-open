@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# onedrive-open (alias: odo): open the local OneDrive folder. Local only: never
+# touches the VM, works offline.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [-p|--print] [SUBPATH]
+
+Open ~/OneDrive (or ~/OneDrive/SUBPATH) in your file manager. Local folder
+only: the Windows VM is not started. Use 'onedrive' to also start live sync.
+
+  -p, --print   print the absolute path instead of opening it
+                (e.g.  cd "\$(odo -p Courses)")
+  -h, --help    show this help
+USAGE
+}
+
+print_only=0
+sub=""
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    -p | --print) print_only=1 ;;
+    --) shift; sub=${1:-}; break ;;
+    -*) usage >&2; die "unknown option: $1" ;;
+    *) sub=$1 ;;
+  esac
+  shift
+done
+
+load_config
+target=$(onedrive_path "$sub")
+if ((print_only)); then
+  printf '%s\n' "$target"
+else
+  open_detached "$target"
+fi

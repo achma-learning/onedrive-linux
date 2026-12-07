@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# onedrive-fix (alias: odfix): repair "OneDrive installed but won't launch"
+# inside the VM, from the host, through the QEMU guest agent.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [--reinstall] [--json]
+
+Runs C:\\onedrive-linux\\fix-onedrive.ps1 as SYSTEM inside the VM (guest agent):
+  - checks OneDrive.exe (per-user / per-machine install)
+  - removes the blocking policies DisableFileSyncNGSC / DisableFileSync
+    (HKLM and every loaded user hive), then gpupdate /force
+  - checks whether OneDrive is running in the user session
+  - if it still fails: shows the last OneDrive events from the Application log
+Starts the VM first if it is off.
+
+  --reinstall   also download the official OneDriveSetup.exe (Microsoft-signed
+                only) and reinstall OneDrive per-machine
+  --json        print the raw JSON report
+  -h, --help    show this help
+USAGE
+}
+
+reinstall=0 raw=0
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --reinstall) reinstall=1 ;;
+    --json) raw=1 ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+load_config
+need_cmd virsh jq base64
+vm_check
+vm_ensure_running
+
+info "Waiting for the guest agent in '$VM'…"
+for ((i = 0; i < 60; i++)); do ga_ping && break; sleep 5; done
+ga_ping || die "the guest agent in '$VM' does not answer (is qemu-guest-agent installed? see odvm)"
+ga_file_exists "$GUEST_DIR\\fix-onedrive.ps1" ||
+  die "$GUEST_DIR\\fix-onedrive.ps1 is missing in the VM (VM not created by onedrive-create-vm? copy templates/*.ps1 there)"
+
+args=(-Json)
+((reinstall)) && args+=(-Reinstall)
+if ((reinstall)); then info "Running fix-onedrive.ps1 (with reinstall)…"; else info "Running fix-onedrive.ps1…"; fi
+rc=0
+ga_ps 900 fix-onedrive.ps1 "${args[@]}" || rc=$?
+((rc == 124)) && die "fix-onedrive.ps1 did not finish within 15 min"
+((rc == 125)) && die "guest agent error while running fix-onedrive.ps1"
+report=$(grep -E '^\{' <<<"$GA_OUT" | tail -n1 || true)
+jq -e . >/dev/null 2>&1 <<<"$report" || die "unexpected output from the VM: ${GA_OUT:-$GA_ERR}"
+
+if ((raw)); then jq . <<<"$report"; exit "$rc"; fi
+
+yn() { if [[ $1 == true ]]; then printf '%syes%s' "$C_GREEN" "$C_RESET"; else printf '%sno%s' "$C_RED" "$C_RESET"; fi; }
+j() { jq -r "$1" <<<"$report"; }
+printf '%sOneDrive in %s%s (%s, run as %s)\n' "$C_BOLD" "$VM" "$C_RESET" "$(j .computer)" "$(j .context)"
+printf '  %-22s %s %s\n' "Installed:" "$(yn "$(j .installed)")" "$(j '.exe // ""')"
+((reinstall)) && printf '  %-22s %s\n' "Reinstalled:" "$(yn "$(j .reinstalled)")"
+printf '  %-22s %s found, %s removed, %s left\n' "Blocking policies:" \
+  "$(j '.policiesFound | length')" "$(j '.policiesRemoved | length')" "$(j '.policiesLeft | length')"
+j '.policiesRemoved[]' | sed 's/^/      removed: /'
+j '.policiesLeft[]' | sed "s/^/      ${C_RED}still set:${C_RESET} /"
+printf '  %-22s %s\n' "Running:" "$(yn "$(j .running)")"
+j '.errors[]' | sed "s/^/  ${C_RED}error:${C_RESET} /"
+if [[ $(j '.events | length') != 0 ]]; then
+  printf '  Recent OneDrive events:\n'
+  j '.events[:5][] | "    \(.time)  \(.level)  \(.provider)/\(.id): \(.message[:140])"'
+fi
+
+if [[ $(j .ok) == true ]]; then
+  ok "OneDrive is installed, unblocked and running."
+  exit 0
+fi
+case $(j '.suggestion // ""') in
+  reboot-or-logon)
+    warn "OneDrive is installed and unblocked but not running in the user session."
+    info "  → reboot the VM (odx, then onedrive) or open it with odvm: the 'OneDrive-Repair' task starts it at logon." ;;
+  reinstall)
+    warn "OneDrive is missing or still fails."
+    info "  → run: $PROG --reinstall" ;;
+  run-as-admin)
+    warn "Some policies could not be removed." ;;
+esac
+exit 1

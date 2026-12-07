@@ -1,0 +1,47 @@
+onedrive-linux
+Copyright (c) 2026 achma-learning. Licensed under the MIT License (see LICENSE).
+
+This project adapts code structure from the following work:
+
+ChrisTitusTech/linutil
+  https://github.com/ChrisTitusTech/linutil
+  Copyright (c) 2025 Chris Titus
+  MIT License
+
+  Adapted (structure and approach, rewritten for Fedora/Debian):
+  - core/tabs/common-script.sh: checkEnv preflight (package manager, distro,
+    escalation tool, super-user group, architecture), command_exists
+    → lib/setup-common.sh
+  - core/tabs/system-setup/*/virtualization.sh: checkKVM, libvirt/QEMU setup
+    and numbered menu → scripts/setup-host.sh
+  - core/tabs/applications-setup/waydroid-setup.sh: overall Waydroid flow
+    (checkEnv → GPU check → install → waydroid init) and the
+    Wayland-session precondition → scripts/install-waydroid.sh
+  Not reproduced: linutil's Arch-only iptables/firewall_backend/polkit
+  edits, piping repo.waydro.id into a root shell, the anbox-modules DKMS
+  build, and the hard stop on NVIDIA GPUs.
+
+  MIT License text (linutil):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+Waydroid (https://github.com/waydroid/waydroid, GPL-3.0) is installed from
+distribution or Waydroid repositories at the user's request; none of its code
+is included here. Behaviour notes in the docs come from its source and
+documentation (docs.waydro.id).
