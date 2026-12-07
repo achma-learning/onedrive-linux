@@ -8,7 +8,7 @@
 #   - libvirt helpers (virsh wrapper, VM start/stop, VM network counters)
 #   - Syncthing REST API helpers
 
-ODL_VERSION="1.0.0"
+ODL_VERSION="2.0.0"
 PROG=${PROG:-${0##*/}}
 ODL_CONFIG=${ONEDRIVE_LINUX_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/onedrive-linux.conf}
 
