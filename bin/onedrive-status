@@ -77,6 +77,31 @@ else
 fi
 if [[ -e /dev/kvm ]]; then row "KVM:" "$(good "/dev/kvm OK")"; else row "KVM:" "$(bad "/dev/kvm missing") (enable VT-x/AMD-V, scripts/setup-host.sh)"; fi
 
+# --- Android (optional Waydroid) ---------------------------------------------
+# shellcheck source=../lib/waydroid.sh
+source "${SELF%/*}/../lib/waydroid.sh"
+if wd_installed; then
+  if ! wd_initialized; then
+    row "Android:" "$(meh "Waydroid installed, not initialised") (install-waydroid.sh)"
+  else
+    if wd_container_active; then cst=$(good running); else cst="stopped (started on demand by oda)"; fi
+    sess=$(wd_status_field Session); vendor=$(wd_status_field "Vendor type")
+    case $sess in
+      RUNNING) sst="$(good RUNNING) ($(wd_status_field Container))" ;;
+      "") sst=$(meh unknown) ;;
+      *) sst=$sess ;;
+    esac
+    row "Android container:" "$cst"
+    row "Android session:" "$sst${vendor:+, vendor $vendor}"
+    if wd_share_mounted; then
+      if [[ $sess == RUNNING ]]; then row "Android share:" "$(good mounted) (Internal storage/OneDrive)"
+      else row "Android share:" "$(bad "mounted but no session") (stale: run odax)"; fi
+    else
+      row "Android share:" "not mounted"
+    fi
+  fi
+fi
+
 # --- Syncthing --------------------------------------------------------------
 if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
   row "Syncthing:" "$(bad "curl/jq missing")"; exit 0

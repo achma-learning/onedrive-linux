@@ -38,3 +38,10 @@ SHUTDOWN_TIMEOUT=120
 
 # Icon name used for desktop notifications
 NOTIFY_ICON="folder-remote"
+
+# Optional Android apps (Waydroid, scripts/install-waydroid.sh):
+# 1 = onedrive-android mounts ~/OneDrive into Android storage
+#     (Android: Internal storage/OneDrive), 0 = never
+ANDROID_SHARE=1
+# Seconds onedrive-android waits for the Android session to start
+ANDROID_TIMEOUT=120

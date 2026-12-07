@@ -10,8 +10,10 @@ CONF_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/onedrive-linux.conf"
 # current names + legacy ones (odv = old alias of onedrive-vm, now odvm)
 NAMES=(onedrive onedrive-open odo onedrive-vm odvm onedrive-sync ods
        onedrive-status odst onedrive-stop odx onedrive-create-vm
-       onedrive-fix odfix onedrive-pair odpair odv)
-DESKTOP_FILES=(onedrive.desktop onedrive-open.desktop onedrive-vm.desktop onedrive-sync.desktop)
+       onedrive-fix odfix onedrive-pair odpair onedrive-android oda
+       onedrive-android-stop odax odv)
+DESKTOP_FILES=(onedrive.desktop onedrive-open.desktop onedrive-vm.desktop onedrive-sync.desktop
+               onedrive-android.desktop onedrive-android-stop.desktop)
 
 DRY=0 PURGE=0
 usage() {
@@ -53,6 +55,14 @@ done
 for f in "${DESKTOP_FILES[@]}"; do
   if [[ -e $APP_DIR/$f ]]; then run rm -f "$APP_DIR/$f"; fi
 done
+if [[ -d $APP_DIR ]]; then
+  # office-app launchers written by scripts/install-artcraft.sh
+  while IFS= read -r -d '' f; do run rm -f "$f"; done \
+    < <(find "$APP_DIR" -maxdepth 1 -name 'onedrive-linux-*.desktop' -print0)
+fi
+if [[ -x /usr/local/libexec/onedrive-linux/waydroid-helper ]]; then
+  echo "note: Waydroid's root helper is still installed: run scripts/install-waydroid.sh --uninstall"
+fi
 if [[ -d $SHARE_DIR ]]; then run rm -rf "$SHARE_DIR"; fi
 if ((PURGE)) && [[ -e $CONF_FILE ]]; then run rm -f "$CONF_FILE"; fi
 

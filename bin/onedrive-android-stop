@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# onedrive-android-stop (alias: odax): unmount the OneDrive share, stop the
+# Android session and the waydroid-container service.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+# shellcheck source=../lib/waydroid.sh
+source "${SELF%/*}/../lib/waydroid.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [--keep-container]
+
+Stop Android (Waydroid) and free its RAM, in this order:
+  1. unmount ~/OneDrive from Android storage (never left behind)
+  2. waydroid session stop
+  3. stop the waydroid-container service, close the Android window
+
+  --keep-container   leave the waydroid-container service running
+  -h, --help         show this help
+USAGE
+}
+
+keep=0
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --keep-container) keep=1 ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+load_config
+wd_installed || die "Waydroid is not installed"
+
+if wd_share_mounted; then
+  info "Unmounting ~/OneDrive from Android…"
+  wd_root share-umount >/dev/null || die "could not unmount $WD_SHARE_TARGET (still in use?)"
+  ok "share unmounted"
+fi
+
+if wd_session_running; then
+  info "Stopping the Android session…"
+  waydroid session stop >/dev/null 2>&1 || warn "'waydroid session stop' failed"
+  for ((i = 0; i < 30; i++)); do wd_session_running || break; sleep 1; done
+fi
+if wd_session_running; then warn "the Android session is still running"; else ok "session stopped"; fi
+
+if ((!keep)) && wd_container_active; then
+  wd_root container-stop || warn "could not stop waydroid-container"
+  ok "waydroid-container stopped"
+fi
+
+# close a nested compositor (cage / weston) that is still open
+pids="$WD_RUN.pids"
+if [[ -s $pids ]]; then
+  read -ra list <"$pids"
+  for p in "${list[@]}"; do
+    [[ $p =~ ^[0-9]+$ ]] && kill "$p" 2>/dev/null || true
+  done
+  rm -f "$pids"
+fi
+notify "Android stopped" "Waydroid session and container stopped."

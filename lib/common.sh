@@ -100,6 +100,8 @@ load_config() {
   SHUTDOWN_TIMEOUT=120
   LIBVIRT_URI="qemu:///system"
   NOTIFY_ICON="folder-remote"
+  ANDROID_SHARE=1
+  ANDROID_TIMEOUT=120
 
   if [[ -f $ODL_CONFIG ]]; then
     # shellcheck source=/dev/null
@@ -109,7 +111,7 @@ load_config() {
   ONEDRIVE_DIR=${ONEDRIVE_DIR%/}
   ST_URL=${ST_URL%/}
   local v
-  for v in QUIET_SECS MAX_WAIT POLL_SECS NET_IDLE_KBPS SHUTDOWN_TIMEOUT ST_INSECURE; do
+  for v in QUIET_SECS MAX_WAIT POLL_SECS NET_IDLE_KBPS SHUTDOWN_TIMEOUT ST_INSECURE ANDROID_SHARE ANDROID_TIMEOUT; do
     [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a non-negative integer (got '${!v}') in $ODL_CONFIG"
   done
   ((POLL_SECS > 0)) || POLL_SECS=10

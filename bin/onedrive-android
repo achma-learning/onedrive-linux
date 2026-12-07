@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# onedrive-android (alias: oda): start Android (Waydroid) on demand and show
+# ~/OneDrive inside it. Optional component: see scripts/install-waydroid.sh.
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+# shellcheck source=../lib/waydroid.sh
+source "${SELF%/*}/../lib/waydroid.sh"
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [--no-share]
+
+Start Android apps (Waydroid) in one window, on demand:
+  1. start the waydroid-container service (not enabled at boot: saves RAM)
+  2. open the Android UI, which also starts the Android session:
+       Wayland: waydroid show-full-ui
+       X11/i3:  cage -- waydroid show-full-ui   (nested Wayland window;
+                falls back to weston's X11 backend if cage is missing)
+  3. wait until 'waydroid status' says Session: RUNNING (ANDROID_TIMEOUT, 120 s)
+  4. mount ~/OneDrive into Android (Internal storage/OneDrive), so Android
+     apps see the files Syncthing keeps in sync
+
+Stop everything with onedrive-android-stop (odax). If you edit the same file
+at the same time in Android, on Linux and on the web, OneDrive can create
+conflict copies.
+
+  --no-share   do not mount ~/OneDrive into Android (config: ANDROID_SHARE=0)
+  -h, --help   show this help
+USAGE
+}
+
+share=1
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --no-share) share=0 ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+load_config
+((ANDROID_SHARE)) || share=0
+wd_need_ready
+need_cmd setsid
+
+stype=$(wd_session_type)
+[[ $stype != other ]] || die "no graphical session found (needs Wayland, or X11 with cage)"
+[[ -n ${XDG_RUNTIME_DIR:-} ]] || die "XDG_RUNTIME_DIR is not set (not a normal desktop login?)"
+PIDS="$WD_RUN.pids" LOG="$WD_RUN.log"
+
+ui_alive() {
+  local p
+  [[ -s $PIDS ]] || return 1
+  read -r p _ <"$PIDS"
+  [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null
+}
+
+mount_share() {
+  ((share)) || return 0
+  [[ -d $ONEDRIVE_DIR ]] || { warn "$ONEDRIVE_DIR missing: share skipped"; return 0; }
+  local i
+  # Android creates its storage (data/media/0) during the first boot
+  for ((i = 0; i < 30; i++)); do
+    if wd_root share-mount >/dev/null 2>>"$LOG"; then
+      ok "$ONEDRIVE_DIR is visible in Android: Internal storage/OneDrive"
+      return 0
+    fi
+    sleep 2
+  done
+  warn "could not mount ~/OneDrive into Android (see $LOG)"
+  return 1
+}
+
+# --- already running? ---------------------------------------------------------
+if wd_session_running; then
+  if ui_alive; then
+    info "Android is already running."
+    if ((share)) && ! wd_share_mounted; then mount_share || true; fi
+    exit 0
+  fi
+  if [[ $stype == x11 ]]; then
+    # A session whose nested compositor is gone has no display left:
+    # restart it inside a new cage window.
+    info "Restarting the Android session inside a new window…"
+    if wd_share_mounted; then wd_root share-umount >/dev/null || true; fi
+    waydroid session stop >/dev/null 2>&1 || true
+    for ((i = 0; i < 20; i++)); do wd_session_running || break; sleep 1; done
+  fi
+fi
+
+# --- container (on demand) ----------------------------------------------------
+if wd_container_active; then
+  ok "waydroid-container running"
+else
+  info "Starting waydroid-container…"
+  wd_root container-start || die "could not start waydroid-container (journalctl -u waydroid-container)"
+fi
+
+# a mount left over from a session that is no longer running
+if wd_share_mounted && ! wd_session_running; then
+  info "Removing a stale OneDrive mount from a previous session…"
+  wd_root share-umount >/dev/null || warn "could not unmount the stale share"
+fi
+
+# --- UI (also starts the session) -------------------------------------------------
+: >"$LOG"
+case $stype in
+  wayland)
+    setsid waydroid show-full-ui >>"$LOG" 2>&1 </dev/null &
+    echo "$!" >"$PIDS" ;;
+  x11)
+    # show-full-ui starts the session itself; it must run *inside* the nested
+    # compositor so the session binds to its WAYLAND_DISPLAY (a session started
+    # outside would use a missing wayland-0 socket).
+    if command -v cage >/dev/null 2>&1; then
+      setsid cage -- waydroid show-full-ui >>"$LOG" 2>&1 </dev/null &
+      echo "$!" >"$PIDS"
+    elif command -v weston >/dev/null 2>&1; then
+      sock=onedrive-android
+      setsid weston --backend=x11-backend.so --socket="$sock" --width=1280 --height=800 \
+        >>"$LOG" 2>&1 </dev/null &
+      wpid=$!
+      for ((i = 0; i < 50; i++)); do [[ -S $XDG_RUNTIME_DIR/$sock ]] && break; sleep 0.2; done
+      [[ -S $XDG_RUNTIME_DIR/$sock ]] || die "weston did not start (see $LOG)"
+      WAYLAND_DISPLAY=$sock setsid waydroid show-full-ui >>"$LOG" 2>&1 </dev/null &
+      echo "$wpid $!" >"$PIDS"
+    else
+      die "X11 session: install 'cage' (or weston) to show Android in a window"
+    fi ;;
+esac
+
+info "Waiting for the Android session (up to ${ANDROID_TIMEOUT}s)…"
+deadline=$((SECONDS + ANDROID_TIMEOUT))
+until wd_session_running; do
+  if ! ui_alive; then
+    tail -n 15 "$LOG" >&2 || true
+    die "the Android window closed before the session started (log: $LOG)"
+  fi
+  if ((SECONDS >= deadline)); then
+    notify -u critical "Android did not start" "Check with: odst, waydroid log"
+    die "no running session after ${ANDROID_TIMEOUT}s (log: $LOG, 'waydroid log')"
+  fi
+  sleep 2
+done
+ok "Android session running ($stype)"
+
+mounted=0
+if mount_share; then ((share)) && mounted=1; fi
+
+# Watcher: when the window closes and the session ends with it
+# (suspend_action=stop), unmount at once so no stale mount is left behind.
+if ((mounted)); then
+  read -r uipid _ <"$PIDS"
+  (
+    while kill -0 "$uipid" 2>/dev/null; do sleep 5; done
+    sleep 5
+    if ! wd_session_running && wd_share_mounted; then
+      wd_root share-umount >/dev/null 2>&1 || true
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+  disown
+fi
+
+if ((mounted)); then
+  notify "Android running" "OneDrive is in Internal storage/OneDrive. Stop with odax."
+else
+  notify "Android running" "Stop with odax."
+fi
+info "Stop Android with: odax"

@@ -8,6 +8,8 @@
 #   3. (inside the VM, automatic)   guest tools, OneDrive, Syncthing
 #   4. onedrive-pair                Syncthing pairing                  (asked, if the VM is ready)
 #   5. scripts/install-artcraft.sh  office apps for OneDrive files     (asked)
+#   +  scripts/install-waydroid.sh  Android apps, OPTIONAL              (asked, default No;
+#                                   never with --yes alone: --with-waydroid)
 # Safe to re-run (idempotent).
 set -euo pipefail
 
@@ -29,13 +31,17 @@ LINKS=(
   onedrive-create-vm:onedrive-create-vm
   onedrive-fix:onedrive-fix        odfix:onedrive-fix
   onedrive-pair:onedrive-pair      odpair:onedrive-pair
+  onedrive-android:onedrive-android            oda:onedrive-android
+  onedrive-android-stop:onedrive-android-stop  odax:onedrive-android-stop
 )
 # names from older releases, removed if (and only if) they point into SHARE_DIR
 LEGACY_LINKS=(odv)
 
 DESKTOP_FILES=(onedrive.desktop onedrive-open.desktop onedrive-vm.desktop onedrive-sync.desktop)
+# installed only when Waydroid is present (scripts/install-waydroid.sh also installs them)
+ANDROID_DESKTOP_FILES=(onedrive-android.desktop onedrive-android-stop.desktop)
 
-DRY=0 DEPS=1 YES=0 APPS=ask PAIR=ask
+DRY=0 DEPS=1 YES=0 APPS=ask PAIR=ask WAYDROID=ask
 
 if [[ -t 1 ]]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=$'\e[0m'
 else B='' G='' Y='' R='' D='' N=''; fi
@@ -66,7 +72,8 @@ ask() {
 
 usage() {
   cat <<EOF
-Usage: ./install.sh [--yes] [--no-deps] [--no-pair] [--no-apps] [--dry-run]
+Usage: ./install.sh [--yes] [--no-deps] [--no-pair] [--no-apps]
+                    [--with-waydroid | --no-waydroid] [--dry-run]
 
 Installs onedrive-linux for the current user and walks through the setup:
   1. host setup (scripts/setup-host.sh: KVM/libvirt, UEFI/TPM firmware,
@@ -74,12 +81,16 @@ Installs onedrive-linux for the current user and walks through the setup:
   -  commands in $BIN_DIR, launchers, config, ~/OneDrive
   4. Syncthing pairing with the VM (onedrive-pair), if the VM is ready [asked]
   5. office apps for OneDrive files (scripts/install-artcraft.sh)     [asked]
+  +  Android apps with Waydroid (scripts/install-waydroid.sh)  [asked, default No]
 Then it prints the command for step 2 (onedrive-create-vm).
 
   -y, --yes   answer yes to every question
   --no-deps   skip step 1
   --no-pair   skip step 4
   --no-apps   skip step 5
+  --with-waydroid  install the optional Waydroid part without asking
+                   (--yes alone never installs it)
+  --no-waydroid    do not ask about Waydroid
   --dry-run   print what would be done, change nothing
   -h, --help  show this help
 EOF
@@ -91,6 +102,8 @@ while (($#)); do
     --no-deps) DEPS=0 ;;
     --no-apps) APPS=no ;;
     --no-pair) PAIR=no ;;
+    --with-waydroid) WAYDROID=yes ;;
+    --no-waydroid) WAYDROID=no ;;
     --dry-run) DRY=1 ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
@@ -129,11 +142,11 @@ fi
 step "Installing the commands into $SHARE_DIR"
 run mkdir -p "$SHARE_DIR" "$BIN_DIR"
 run rm -rf "$SHARE_DIR/bin" "$SHARE_DIR/lib" "$SHARE_DIR/i3" "$SHARE_DIR/syncthing" \
-  "$SHARE_DIR/templates" "$SHARE_DIR/scripts" "$SHARE_DIR/docs"
+  "$SHARE_DIR/templates" "$SHARE_DIR/scripts" "$SHARE_DIR/docs" "$SHARE_DIR/desktop"
 run cp -R "$SRC_DIR/bin" "$SRC_DIR/lib" "$SRC_DIR/i3" "$SRC_DIR/syncthing" \
-  "$SRC_DIR/templates" "$SRC_DIR/scripts" "$SRC_DIR/docs" "$SHARE_DIR/"
+  "$SRC_DIR/templates" "$SRC_DIR/scripts" "$SRC_DIR/docs" "$SRC_DIR/desktop" "$SHARE_DIR/"
 run install -m 0755 "$SRC_DIR/uninstall.sh" "$SHARE_DIR/uninstall.sh"
-run chmod 0755 "$SHARE_DIR"/bin/* "$SHARE_DIR"/scripts/*.sh
+run chmod 0755 "$SHARE_DIR"/bin/* "$SHARE_DIR"/scripts/*.sh "$SHARE_DIR/scripts/waydroid-helper"
 
 # ours LINK: true if LINK is a symlink into SHARE_DIR
 ours() { [[ -L $1 && $(readlink "$1") == "$SHARE_DIR"/* ]]; }
@@ -175,7 +188,9 @@ else
 fi
 
 run mkdir -p "$APP_DIR"
-for f in "${DESKTOP_FILES[@]}"; do
+desktop_files=("${DESKTOP_FILES[@]}")
+command -v waydroid >/dev/null 2>&1 && desktop_files+=("${ANDROID_DESKTOP_FILES[@]}")
+for f in "${desktop_files[@]}"; do
   run_sh "sed 's|@HOME@|$HOME|g' '$SRC_DIR/desktop/$f' > '$APP_DIR/$f'"
 done
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -224,6 +239,27 @@ elif ask "Install WordCraft, DeckCraft, GridCraft and PdfCraft (open-source, alp
   "$SRC_DIR/scripts/install-artcraft.sh" "${child_flags[@]}" || warn "office apps: see messages above"
 else
   ok "skipped: run $SRC_DIR/scripts/install-artcraft.sh any time"
+fi
+
+# --------------------------------------------------------------------------
+# Optional: Waydroid (never implicit: default No, --yes alone does not install it)
+# --------------------------------------------------------------------------
+step "Optional: Android apps (Waydroid)"
+wd_flags=()
+((DRY)) && wd_flags+=(--dry-run)
+if [[ $WAYDROID == no ]]; then
+  ok "skipped (--no-waydroid)"
+elif [[ $WAYDROID == yes ]]; then
+  "$SRC_DIR/scripts/install-waydroid.sh" --yes "${wd_flags[@]}" || warn "Waydroid: see messages above"
+elif ((YES)) || [[ ! -t 0 ]]; then
+  ok "not installed (optional): pass --with-waydroid, or run scripts/install-waydroid.sh"
+else
+  read -rp "Install Waydroid (optional, ~2 GB RAM when running)? [y/N] " a
+  if [[ ${a,,} == y* ]]; then
+    "$SRC_DIR/scripts/install-waydroid.sh" --yes "${wd_flags[@]}" || warn "Waydroid: see messages above"
+  else
+    ok "skipped: run $SRC_DIR/scripts/install-waydroid.sh any time"
+  fi
 fi
 
 # --------------------------------------------------------------------------
