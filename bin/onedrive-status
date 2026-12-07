@@ -46,10 +46,36 @@ else
   case $state in
     running) row "VM ($VM):" "$(good running)" ;;
     "shut off") row "VM ($VM):" "shut off" ;;
-    "") row "VM ($VM):" "$(bad "not found")" ;;
+    "") row "VM ($VM):" "$(bad "not found") (create it: onedrive-create-vm)" ;;
     *) row "VM ($VM):" "$(meh "$state")" ;;
   esac
+  if [[ -n $state ]]; then
+    ed=$(vm_edition)
+    if [[ -n $ed ]] && source "${SELF%/*}/../lib/editions.sh" && edition_load "$ed"; then
+      row "Edition:" "$ED_NAME (support until $ED_SUPPORT)"
+    else
+      row "Edition:" "unknown (not created by onedrive-create-vm)"
+    fi
+  fi
+  if vsh net-info default 2>/dev/null | grep -qE '^Active:[[:space:]]+yes'; then
+    row "Network 'default':" "$(good active)"
+  else
+    row "Network 'default':" "$(bad inactive) (virsh -c $LIBVIRT_URI net-start default)"
+  fi
+  if [[ $state == running ]] && command -v jq >/dev/null 2>&1; then
+    if ga_ping; then
+      row "Guest agent:" "$(good responding)"
+      if ga_exec 30 tasklist.exe /FI "IMAGENAME eq OneDrive.exe" /NH /FO CSV && [[ $GA_OUT == *OneDrive.exe* ]]; then
+        row "OneDrive in VM:" "$(good running)"
+      else
+        row "OneDrive in VM:" "$(bad "not running") (try: odfix)"
+      fi
+    else
+      row "Guest agent:" "$(meh "not responding") (booting, or qemu-guest-agent missing)"
+    fi
+  fi
 fi
+if [[ -e /dev/kvm ]]; then row "KVM:" "$(good "/dev/kvm OK")"; else row "KVM:" "$(bad "/dev/kvm missing") (enable VT-x/AMD-V, scripts/setup-host.sh)"; fi
 
 # --- Syncthing --------------------------------------------------------------
 if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
@@ -62,7 +88,7 @@ fi
 if ! st_ping; then
   row "Syncthing (host):" "$(bad "not answering at $ST_URL")"; exit 0
 fi
-ver=$(api /rest/system/version | jq -r '.version // "?"')
+ver=$(api /rest/system/version 2>/dev/null | jq -r '.version // "?"' 2>/dev/null) || ver='?'
 row "Syncthing (host):" "$(good up) ($ver)"
 
 FOLDER_Q=$(uri_encode "$FOLDER_ID")
@@ -85,11 +111,11 @@ if [[ -z $VM_DEVICE_ID ]]; then
   row "VM device:" "$(meh "VM_DEVICE_ID not set in config")"
 else
   DEVICE_Q=$(uri_encode "$VM_DEVICE_ID")
-  conn=$(api /rest/system/connections | jq -c --arg d "$VM_DEVICE_ID" '.connections[$d] // {}')
+  conn=$(api /rest/system/connections 2>/dev/null | jq -c --arg d "$VM_DEVICE_ID" '.connections[$d] // {}' 2>/dev/null) || conn='{}'
   if jq -e '.connected == true' <<<"$conn" >/dev/null; then
     row "VM device:" "$(good connected) ($(jq -r '.address // "?"' <<<"$conn"))"
   else
-    seen=$(api /rest/stats/device | jq -r --arg d "$VM_DEVICE_ID" '.[$d].lastSeen // ""')
+    seen=$(api /rest/stats/device 2>/dev/null | jq -r --arg d "$VM_DEVICE_ID" '.[$d].lastSeen // ""' 2>/dev/null) || seen=''
     if [[ -n $seen && $seen != 1970-* ]] && ts=$(date -d "$seen" +%s 2>/dev/null); then
       row "VM device:" "$(meh disconnected) (last seen $(human_age "$ts"))"
     else
@@ -104,7 +130,7 @@ else
   fi
 fi
 
-last=$(api /rest/stats/folder | jq -c --arg f "$FOLDER_ID" '.[$f].lastFile // {}')
+last=$(api /rest/stats/folder 2>/dev/null | jq -c --arg f "$FOLDER_ID" '.[$f].lastFile // {}' 2>/dev/null) || last='{}'
 lf=$(jq -r '.filename // ""' <<<"$last")
 at=$(jq -r '.at // ""' <<<"$last")
 if [[ -n $lf ]] && ts=$(date -d "$at" +%s 2>/dev/null); then

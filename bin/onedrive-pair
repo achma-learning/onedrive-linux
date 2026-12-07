@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# onedrive-pair (alias: odpair): one-time Syncthing pairing between the host
+# (~/OneDrive) and the VM (the user's OneDrive folder).
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=../lib/common.sh
+source "${SELF%/*}/../lib/common.sh"
+REPO_STIGNORE=$(readlink -f "${SELF%/*}/../syncthing/stignore")
+
+usage() {
+  cat <<USAGE
+Usage: $PROG
+
+One-time pairing (safe to re-run):
+  1. reads the VM's Syncthing device ID and OneDrive folder through the guest agent
+  2. host Syncthing: adds the VM as a device, shares ~/OneDrive with it
+     (folder ID "$FOLDER_ID", Send & Receive)
+  3. VM Syncthing: adds this host (tcp://<libvirt gateway>:22000), shares its
+     OneDrive folder with the same folder ID, GUI on 127.0.0.1 only
+  4. writes the same ignore patterns (.stignore) on both sides
+  5. saves VM_DEVICE_ID / FOLDER_ID in $ODL_CONFIG
+
+Sign in to OneDrive inside the VM first (odvm).
+  -h, --help   show this help
+USAGE
+}
+load_config
+case ${1:-} in
+  -h | --help) usage; exit 0 ;;
+  "") ;;
+  *) usage >&2; die "unknown argument: $1" ;;
+esac
+
+need_cmd virsh curl jq base64
+vm_check
+st_load_api_key
+st_ensure_up
+FOLDER_Q=$(uri_encode "$FOLDER_ID")
+
+# --- VM up + guest agent -------------------------------------------------------
+vm_ensure_running
+info "Waiting for the guest agent…"
+for ((i = 0; i < 60; i++)); do ga_ping && break; sleep 5; done
+ga_ping || die "the guest agent in '$VM' does not answer"
+ga_file_exists "$GUEST_DIR\\syncthing-helper.ps1" ||
+  die "$GUEST_DIR\\syncthing-helper.ps1 missing in the VM (created without onedrive-create-vm?)"
+
+# The VM's Syncthing starts at logon and may need a moment after boot.
+info "Reading the VM's Syncthing…"
+guest=""
+for ((i = 0; i < 12; i++)); do
+  ga_ps 120 syncthing-helper.ps1 -Action info || true
+  guest=$(grep -E '^\{' <<<"$GA_OUT" | tail -n1 || true)
+  [[ $(jq -r '.syncthingRunning // false' <<<"$guest" 2>/dev/null) == true ]] && break
+  sleep 10
+done
+jq -e . >/dev/null 2>&1 <<<"$guest" || die "no answer from syncthing-helper.ps1: ${GA_OUT:-$GA_ERR}"
+[[ $(jq -r .syncthingRunning <<<"$guest") == true ]] ||
+  die "Syncthing is not running in the VM: $(jq -r '.error // "unknown error"' <<<"$guest"). Log in once with odvm."
+[[ $(jq -r .oneDriveSignedIn <<<"$guest") == true ]] ||
+  die "OneDrive is not signed in inside the VM yet. Open it with 'odvm', sign in with your university account, wait for the first download, then run $PROG again."
+
+VM_ID=$(jq -r .deviceId <<<"$guest")
+VM_FOLDER=$(jq -r .oneDriveFolder <<<"$guest")
+HOST_ID=$(api /rest/system/status | jq -r .myID)
+[[ -n $VM_ID && $VM_ID != null && -n $HOST_ID ]] || die "could not read device IDs"
+DEVICE_Q=$(uri_encode "$VM_ID")
+GW=$(vsh net-dumpxml default 2>/dev/null | sed -n "s/.*<ip address=['\"]\([0-9.]*\)['\"].*/\1/p" | head -n1)
+GW=${GW:-192.168.122.1}
+info "VM device  $VM_ID"
+info "VM folder  $VM_FOLDER"
+info "Host       $HOST_ID (reachable from the VM at tcp://$GW:22000)"
+
+# --- ignore patterns: the host's existing .stignore wins, else the repo default
+mkdir -p "$ONEDRIVE_DIR"
+if [[ -s $ONEDRIVE_DIR/.stignore ]]; then ign_src=$ONEDRIVE_DIR/.stignore; else ign_src=$REPO_STIGNORE; fi
+IGN_JSON=$(jq -Rnc '{ignore: [inputs]}' <"$ign_src")
+IGN_B64=$(base64 -w0 <"$ign_src")
+
+json_put()   { api "$1" -X PUT   -H 'Content-Type: application/json' -d "$2" >/dev/null; }
+json_patch() { api "$1" -X PATCH -H 'Content-Type: application/json' -d "$2" >/dev/null; }
+
+# --- host side -----------------------------------------------------------------------
+step_host() {
+  local name existing devs
+  name="$VM (OneDrive VM)"
+  json_put "/rest/config/devices/$DEVICE_Q" \
+    "$(jq -cn --arg id "$VM_ID" --arg n "$name" '{deviceID: $id, name: $n, addresses: ["dynamic"]}')"
+  if existing=$(api "/rest/config/folders/$FOLDER_Q" 2>/dev/null); then
+    devs=$(jq -c --arg id "$VM_ID" '.devices | if any(.deviceID == $id) then . else . + [{deviceID: $id}] end' <<<"$existing")
+    json_patch "/rest/config/folders/$FOLDER_Q" "{\"devices\": $devs}"
+    local p
+    p=$(jq -r .path <<<"$existing")
+    [[ ${p%/} == "$ONEDRIVE_DIR" ]] || warn "host folder '$FOLDER_ID' points to $p, not $ONEDRIVE_DIR (left as is)"
+  else
+    json_put "/rest/config/folders/$FOLDER_Q" "$(jq -cn --arg id "$FOLDER_ID" --arg p "$ONEDRIVE_DIR" \
+      --arg h "$HOST_ID" --arg v "$VM_ID" \
+      '{id: $id, label: "OneDrive", path: $p, type: "sendreceive", fsWatcherEnabled: true,
+        devices: [{deviceID: $h}, {deviceID: $v}]}')"
+  fi
+  api "/rest/db/ignores?folder=$FOLDER_Q" -X POST -H 'Content-Type: application/json' -d "$IGN_JSON" >/dev/null
+}
+step_host || die "configuring the host's Syncthing failed"
+ok "host: VM device added, $ONEDRIVE_DIR shared as '$FOLDER_ID', .stignore written"
+
+# --- VM side -------------------------------------------------------------------------------
+rc=0
+ga_ps 180 syncthing-helper.ps1 -Action configure -HostId "$HOST_ID" -HostName "$(hostname -s 2>/dev/null || echo linux-host)" \
+  -HostAddress "tcp://$GW:22000" -FolderId "$FOLDER_ID" -FolderLabel OneDrive -IgnoreB64 "$IGN_B64" || rc=$?
+res=$(grep -E '^\{' <<<"$GA_OUT" | tail -n1 || true)
+if ((rc != 0)) || [[ $(jq -r '.ok // false' <<<"$res" 2>/dev/null) != true ]]; then
+  die "configuring the VM's Syncthing failed: $(jq -r '.error // empty' <<<"$res" 2>/dev/null || true) ${GA_ERR:-}"
+fi
+ok "VM: host device added, '$VM_FOLDER' shared as '$FOLDER_ID', GUI on 127.0.0.1, .stignore written"
+
+# --- config + connection check ------------------------------------------------------
+conf_set VM_DEVICE_ID "$VM_ID"
+conf_set FOLDER_ID "$FOLDER_ID"
+VM_DEVICE_ID=$VM_ID
+ok "saved VM_DEVICE_ID and FOLDER_ID in $ODL_CONFIG"
+
+info "Waiting for the two Syncthing instances to connect…"
+if st_wait_connected 120; then
+  ok "connected. The first sync merges both folders: watch it with odst."
+  if [[ -n $(find "$ONEDRIVE_DIR" -mindepth 1 -not -name '.st*' -print -quit 2>/dev/null) ]]; then
+    warn "$ONEDRIVE_DIR already had files: identical files are skipped, differing ones become *.sync-conflict-*"
+  fi
+  notify "OneDrive paired" "Syncthing: ~/OneDrive ⇄ $VM ($VM_FOLDER)"
+else
+  warn "not connected after 2 min. Check the host firewall (Fedora: firewalld zone 'libvirt' must allow 'syncthing'), then odst"
+  exit 1
+fi
