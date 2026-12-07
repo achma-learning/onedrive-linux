@@ -22,7 +22,8 @@ Prepares this computer to run the OneDrive Windows VM:
   packages (QEMU/KVM, libvirt, virt-install/viewer, OVMF UEFI, swtpm TPM,
   libvirt-nss, xorriso, wimlib, jq, curl, libnotify, Syncthing, Flatpak),
   'libvirt' + 'kvm' groups, libvirt daemons, the 'default' network,
-  VM name resolution (nsswitch) and the Syncthing user service.
+  the firewall port for Syncthing (firewalld zone 'libvirt' / ufw), VM name
+  resolution (nsswitch) and the Syncthing user service.
 
 Without --yes a numbered menu asks what to do. Every step is idempotent:
 green = already done, yellow = doing it now.
@@ -180,6 +181,38 @@ setupNetwork() {
 }
 
 # --------------------------------------------------------------------------
+# Firewall: the VM must reach the host's Syncthing on TCP 22000
+# --------------------------------------------------------------------------
+setupFirewall() {
+  header "Firewall (VM → host Syncthing)"
+  local did=0
+  if command_exists firewall-cmd && as_root firewall-cmd --state >/dev/null 2>&1; then
+    # VMs on libvirt's default network live in firewalld's 'libvirt' zone,
+    # which blocks the Syncthing port by default.
+    if ! as_root firewall-cmd --get-zones 2>/dev/null | tr ' ' '\n' | grep -qx libvirt; then
+      warn "firewalld has no 'libvirt' zone yet (start libvirt first, then re-run)"
+    elif as_root firewall-cmd --permanent --zone=libvirt --query-service=syncthing >/dev/null 2>&1; then
+      already "firewalld: syncthing allowed in zone 'libvirt'"
+    else
+      doing "firewalld: allowing syncthing in zone 'libvirt'"
+      priv firewall-cmd --permanent --zone=libvirt --add-service=syncthing
+      priv firewall-cmd --reload
+    fi
+    did=1
+  fi
+  if command_exists ufw && as_root ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if as_root ufw status 2>/dev/null | grep -q '22000/tcp.*192.168.122.0/24'; then
+      already "ufw: 22000/tcp allowed from 192.168.122.0/24"
+    else
+      doing "ufw: allowing 22000/tcp from the VM network"
+      priv ufw allow from 192.168.122.0/24 to any port 22000 proto tcp
+    fi
+    did=1
+  fi
+  ((did)) || already "no active firewalld/ufw: nothing to open"
+}
+
+# --------------------------------------------------------------------------
 # nsswitch: resolve VMs by name (libvirt = DHCP hostname, libvirt_guest = domain name)
 # --------------------------------------------------------------------------
 setupNsswitch() {
@@ -259,6 +292,7 @@ full_setup() {
   setupGroups
   setupDaemons
   setupNetwork
+  setupFirewall
   setupNsswitch
   setupSyncthing
   selfTest
@@ -270,7 +304,7 @@ menu() {
 ${BOLD}onedrive-linux host setup${RC}
   1) Full setup (recommended)
   2) Packages only
-  3) Groups + libvirt daemons + default network
+  3) Groups + libvirt daemons + default network + firewall
   4) VM name resolution (nsswitch)
   5) Syncthing user service
   6) Self-test only
@@ -281,7 +315,7 @@ EOF
   case ${choice:-1} in
     1) full_setup ;;
     2) setupPackages ;;
-    3) setupGroups; setupDaemons; setupNetwork; selfTest ;;
+    3) setupGroups; setupDaemons; setupNetwork; setupFirewall; selfTest ;;
     4) setupNsswitch ;;
     5) setupSyncthing ;;
     6) selfTest ;;
