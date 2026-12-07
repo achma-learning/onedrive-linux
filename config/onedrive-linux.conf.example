@@ -1,0 +1,40 @@
+# ~/.config/onedrive-linux.conf: sourced by bash; use shell syntax.
+# Every key is optional; the values below are the defaults.
+
+# libvirt domain (VM) name and connection URI
+VM="win-onedrive"
+LIBVIRT_URI="qemu:///system"
+
+# Local copy of your OneDrive (shared with the VM through Syncthing)
+ONEDRIVE_DIR="$HOME/OneDrive"
+
+# Syncthing folder ID: must be identical on the host and inside the VM
+FOLDER_ID="onedrive"
+
+# Syncthing device ID of the VM (REQUIRED for onedrive / onedrive-sync / status).
+# Inside the VM: Syncthing GUI → Actions → Show ID.
+VM_DEVICE_ID=""
+
+# Host Syncthing REST API. Empty key = read automatically from
+# ~/.local/state/syncthing/config.xml or ~/.config/syncthing/config.xml
+ST_URL="http://127.0.0.1:8384"
+ST_API_KEY=""
+# Set to 1 if your GUI uses https with Syncthing's self-signed certificate
+ST_INSECURE=0
+
+# onedrive-sync: a round is finished when the host is idle and needs nothing,
+# the VM is 100% complete, and nothing changed for QUIET_SECS seconds.
+QUIET_SECS=180
+# Give up (and leave the VM running) after this many seconds
+MAX_WAIT=3600
+# Poll interval
+POLL_SECS=10
+# VM network traffic above this rate (KiB/s, rx+tx) counts as "still busy"
+# (OneDrive uploading/downloading inside the VM). 0 disables the check.
+NET_IDLE_KBPS=64
+
+# onedrive-stop / onedrive-sync: graceful shutdown timeout (seconds)
+SHUTDOWN_TIMEOUT=120
+
+# Icon name used for desktop notifications
+NOTIFY_ICON="folder-remote"

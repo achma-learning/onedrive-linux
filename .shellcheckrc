@@ -1,0 +1,3 @@
+# Follow `source` statements relative to each script's own directory.
+source-path=SCRIPTDIR
+external-sources=true

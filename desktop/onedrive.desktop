@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OneDrive
+Comment=Start the OneDrive VM headless (live sync) and open the local folder
+Exec=@HOME@/.local/bin/onedrive
+Icon=folder-remote
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=false
+Keywords=onedrive;cloud;sync;

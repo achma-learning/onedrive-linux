@@ -1,0 +1,17 @@
+// Syncthing ignore patterns for the OneDrive folder.
+// Put this file as .stignore in the folder root on BOTH the Linux host and
+// the Windows VM (ignore patterns are not synced between devices).
+// (?d) = Syncthing may delete these if they block removing a directory.
+
+// Windows / Explorer metadata
+(?d)desktop.ini
+(?d)Thumbs.db
+
+// Microsoft Office lock/owner files
+~$*
+
+// LibreOffice lock files
+.~lock.*#
+
+// Temporary files
+*.tmp

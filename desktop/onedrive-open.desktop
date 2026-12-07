@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OneDrive (local only)
+Comment=Open the local OneDrive folder without starting the VM
+Exec=@HOME@/.local/bin/onedrive-open
+Icon=folder
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=false

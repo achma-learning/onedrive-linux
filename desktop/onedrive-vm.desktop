@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OneDrive VM
+Comment=Start the OneDrive Windows VM and open its window
+Exec=@HOME@/.local/bin/onedrive-vm
+Icon=computer
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=false
