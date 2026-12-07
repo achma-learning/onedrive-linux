@@ -1,0 +1,36 @@
+name: shellcheck
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: bash -n (syntax)
+        run: |
+          for f in install.sh uninstall.sh lib/*.sh bin/*; do
+            echo "bash -n $f"; bash -n "$f"
+          done
+
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -x install.sh uninstall.sh lib/*.sh bin/*
+
+      - name: help texts run
+        run: for f in bin/*; do "$f" --help >/dev/null; done
+
+      - name: no legacy 'odv' alias left
+        # odv may only appear where it is cleaned up as a legacy name.
+        run: |
+          if grep -rnw -e odv . --exclude-dir=.git --exclude=CHANGELOG.md \
+               --exclude=install.sh --exclude=uninstall.sh --exclude=shellcheck.yml; then
+            echo "found references to the old 'odv' alias"; exit 1
+          fi
