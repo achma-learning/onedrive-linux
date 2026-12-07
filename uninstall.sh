@@ -9,7 +9,8 @@ BIN_DIR="$HOME/.local/bin"
 CONF_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/onedrive-linux.conf"
 # current names + legacy ones (odv = old alias of onedrive-vm, now odvm)
 NAMES=(onedrive onedrive-open odo onedrive-vm odvm onedrive-sync ods
-       onedrive-status odst onedrive-stop odx odv)
+       onedrive-status odst onedrive-stop odx onedrive-create-vm
+       onedrive-fix odfix onedrive-pair odpair odv)
 DESKTOP_FILES=(onedrive.desktop onedrive-open.desktop onedrive-vm.desktop onedrive-sync.desktop)
 
 DRY=0 PURGE=0
@@ -18,8 +19,10 @@ usage() {
 Usage: uninstall.sh [--purge] [--dry-run]
 
 Removes the command links (only those pointing into $SHARE_DIR), the
-desktop launchers and $SHARE_DIR. Keeps ~/OneDrive, the VM, Syncthing
-and all packages.
+desktop launchers and $SHARE_DIR (scripts, cached ISOs in iso/, office
+apps installed as AppImages in apps/). Keeps ~/OneDrive, the VM, Syncthing
+and all packages. Office apps: run scripts/install-artcraft.sh --uninstall
+first if you installed them.
 
   --purge     also delete $CONF_FILE
   --dry-run   print what would be removed
